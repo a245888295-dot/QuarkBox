@@ -15,18 +15,34 @@ extension String.Encoding {
 }
 
 public final class AppStore {
-    private let lock = NSLock()
+    private let lock = NSRecursiveLock()
     private let fm = FileManager.default
+    private var _config: AppConfig = AppConfig()
+    private var _library: [MediaItem] = []
+    private var _progress: [String: ItemProgress] = [:]
+    private var _playerPrefs: [String: Any] = [:]
 
     public let dataDir: URL
     public let coverDir: URL
     public let subDir: URL
     public let cacheDir: URL
 
-    public var config: AppConfig = AppConfig()
-    public var library: [MediaItem] = []
-    public var progress: [String: ItemProgress] = [:]
-    public var playerPrefs: [String: Any] = [:]
+    public var config: AppConfig {
+        get { lock.lock(); defer { lock.unlock() }; return _config }
+        set { lock.lock(); defer { lock.unlock() }; _config = newValue }
+    }
+    public var library: [MediaItem] {
+        get { lock.lock(); defer { lock.unlock() }; return _library }
+        set { lock.lock(); defer { lock.unlock() }; _library = newValue }
+    }
+    public var progress: [String: ItemProgress] {
+        get { lock.lock(); defer { lock.unlock() }; return _progress }
+        set { lock.lock(); defer { lock.unlock() }; _progress = newValue }
+    }
+    public var playerPrefs: [String: Any] {
+        get { lock.lock(); defer { lock.unlock() }; return _playerPrefs }
+        set { lock.lock(); defer { lock.unlock() }; _playerPrefs = newValue }
+    }
 
     public init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -256,6 +272,20 @@ public final class AppStore {
         if d["preferOriginalStream"] != nil {
             cfg.preferOriginalStream = JsonHelper.boolVal(d, "preferOriginalStream", cfg.preferOriginalStream)
         }
+        cfg.tmdbApiKey = JsonHelper.str(d, "tmdbApiKey")
+        let tApi = JsonHelper.str(d, "tmdbApiBase")
+        if !tApi.isEmpty { cfg.tmdbApiBase = tApi }
+        let tImg = JsonHelper.str(d, "tmdbImageBase")
+        if !tImg.isEmpty { cfg.tmdbImageBase = tImg }
+        if d["preferTmdbScraper"] != nil {
+            cfg.preferTmdbScraper = JsonHelper.boolVal(d, "preferTmdbScraper", true)
+        } else if let s = JsonHelper.dict(d, "settings"), s["preferTmdbScraper"] != nil {
+            cfg.preferTmdbScraper = JsonHelper.boolVal(s, "preferTmdbScraper", true)
+        }
+        if d["autoCloudSync"] != nil {
+            cfg.autoCloudSync = JsonHelper.boolVal(d, "autoCloudSync", true)
+        }
+        cfg.lastCloudSyncAt = JsonHelper.int64Val(d, "lastCloudSyncAt")
 
         if let u = JsonHelper.dict(d, "user") {
             let raw = JsonHelper.dict(u, "raw")
@@ -315,9 +345,16 @@ public final class AppStore {
             "cookies": config.cookies,
             "cookies115": config.cookies115,
             "lastScanAt": config.lastScanAt,
+            "tmdbApiKey": config.tmdbApiKey,
+            "tmdbApiBase": config.tmdbApiBase.isEmpty ? "https://api.tmdb.org/3" : config.tmdbApiBase,
+            "tmdbImageBase": config.tmdbImageBase.isEmpty ? "https://image.tmdb.org/t/p/w500" : config.tmdbImageBase,
+            "preferTmdbScraper": config.preferTmdbScraper,
+            "autoCloudSync": config.autoCloudSync,
+            "lastCloudSyncAt": config.lastCloudSyncAt,
             "settings": [
                 "autoMatch": config.autoMatch,
-                "preferOriginalStream": config.preferOriginalStream
+                "preferOriginalStream": config.preferOriginalStream,
+                "preferTmdbScraper": config.preferTmdbScraper
             ],
             "scanRoots": config.scanRoots.map { r -> [String: Any] in
                 ["fid": r.fid, "name": r.name, "path": r.path, "provider": r.provider.isEmpty ? "quark" : r.provider]
@@ -366,7 +403,7 @@ public final class AppStore {
         library = list
     }
 
-    private func parseMediaItem(_ d: [String: Any]) -> MediaItem {
+    public func parseMediaItem(_ d: [String: Any]) -> MediaItem {
         var item = MediaItem()
         item.id = JsonHelper.str(d, "id")
         item.key = JsonHelper.str(d, "key")
@@ -424,6 +461,7 @@ public final class AppStore {
             item.subtitles.append(SubtitleTrack(
                 fid: JsonHelper.str(sd, "fid"),
                 name: JsonHelper.str(sd, "name"),
+                path: JsonHelper.str(sd, "path"),
                 ext: JsonHelper.str(sd, "ext"),
                 isDefault: JsonHelper.boolVal(sd, "default"),
                 provider: sp.isEmpty ? "quark" : sp,
@@ -451,14 +489,24 @@ public final class AppStore {
                 durations: JsonHelper.strList(md, "durations"),
                 episodesCount: JsonHelper.intVal(md, "episodesCount"),
                 detailLoaded: JsonHelper.boolVal(md, "detailLoaded"),
-                source: JsonHelper.str(md, "source")
+                source: JsonHelper.str(md, "source"),
+                collectionName: JsonHelper.str(md, "collectionName")
             )
         }
         return item
     }
 
     public func saveLibrary() {
-        let items: [[String: Any]] = library.map { it in
+        let items: [[String: Any]] = library.map { serializeMediaItem($0) }
+        let payload: [String: Any] = [
+            "version": 2,
+            "updatedAt": JsonHelper.nowMs(),
+            "items": items
+        ]
+        writeJsonAtomic(dataDir.appendingPathComponent("library.json"), payload)
+    }
+
+    public func serializeMediaItem(_ it: MediaItem) -> [String: Any] {
             let files: [[String: Any]] = it.files.map { f in
                 var fd: [String: Any] = [
                     "fid": f.fid,
@@ -485,6 +533,7 @@ public final class AppStore {
                 [
                     "fid": s.fid,
                     "name": s.name,
+                    "path": s.path,
                     "ext": s.ext,
                     "default": s.isDefault,
                     "provider": s.provider.isEmpty ? "quark" : s.provider,
@@ -532,20 +581,45 @@ public final class AppStore {
                     "durations": m.durations,
                     "episodesCount": m.episodesCount,
                     "detailLoaded": m.detailLoaded,
-                    "source": m.source
+                    "source": m.source,
+                    "collectionName": m.collectionName
                 ]
                 if let y = m.year { md["year"] = y }
                 dict["meta"] = md
             }
             return dict
-        }
+    }
 
-        let payload: [String: Any] = [
-            "version": 2,
-            "updatedAt": JsonHelper.nowMs(),
-            "items": items
-        ]
-        writeJsonAtomic(dataDir.appendingPathComponent("library.json"), payload)
+    public func saveProgressMap() {
+        var ser: [String: Any] = [:]
+        for (k, v) in progress {
+            var fObj: [String: Any] = [:]
+            for (fk, fp) in v.files {
+                fObj[fk] = ["time": fp.time, "duration": fp.duration, "at": fp.at]
+            }
+            ser[k] = ["lastFid": v.lastFid, "lastAt": v.lastAt, "files": fObj]
+        }
+        writeJsonAtomic(dataDir.appendingPathComponent("progress.json"), ["version": 2, "items": ser])
+    }
+
+    @discardableResult
+    public func removeMediaItem(_ itemId: String) -> Bool {
+        guard !itemId.isEmpty else { return false }
+        let before = library.count
+        library.removeAll { $0.id == itemId }
+        guard library.count < before else { return false }
+        progress.removeValue(forKey: itemId)
+        saveLibrary()
+        var ser: [String: Any] = [:]
+        for (k, v) in progress {
+            var fObj: [String: Any] = [:]
+            for (fk, fp) in v.files {
+                fObj[fk] = ["time": fp.time, "duration": fp.duration, "at": fp.at]
+            }
+            ser[k] = ["lastFid": v.lastFid, "lastAt": v.lastAt, "files": fObj]
+        }
+        writeJsonAtomic(dataDir.appendingPathComponent("progress.json"), ["version": 2, "items": ser])
+        return true
     }
 
     private func loadProgress() {

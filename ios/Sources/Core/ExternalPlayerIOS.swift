@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import QuarkBoxCore
 
 public enum ExternalIOSPlayer: String, CaseIterable, Identifiable {
     case infuse = "Infuse"

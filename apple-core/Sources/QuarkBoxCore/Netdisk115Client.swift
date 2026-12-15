@@ -20,6 +20,14 @@ public struct Qr115SessionInfo {
     public var time: Int64 = 0
     public var qrUrl: String = ""
     public var expiresAt: Int64 = 0
+
+    public init(uid: String = "", sign: String = "", time: Int64 = 0, qrUrl: String = "", expiresAt: Int64 = 0) {
+        self.uid = uid
+        self.sign = sign
+        self.time = time
+        self.qrUrl = qrUrl
+        self.expiresAt = expiresAt
+    }
 }
 
 /// Pure-Swift standard 115 M115 payload cipher (1024-bit RSA PKCS#1 v1.5 + custom XOR transform)

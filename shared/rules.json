@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "hardsubFilenameRegex": "(?:内嵌|硬字幕|硬中|硬压|中英硬字|双语硬字|hardsub|hcsub|burned[\\s._\\-]?in|[\\s._\\-\\[]hc[\\s._\\-\\]])",
+  "hardsubThresholds": {
+    "letterboxDarkLum": 18,
+    "letterboxRowDarkLum": 22,
+    "letterboxStrokeLum": 140,
+    "letterboxMaxChannel": 160,
+    "minLetterboxTextRows": 5,
+    "stationarityThreshold": 0.70,
+    "maskChangeThreshold": 0.15
+  },
+  "subtitleScoring": {
+    "minRuntimeRatio": 0.55,
+    "maxRuntimeOverSec": 90.0,
+    "clusterTightSec": 6.0,
+    "clusterTightBonus": 220,
+    "clusterWideSec": 15.0,
+    "clusterWideBonus": 80,
+    "outlierSec": 45.0,
+    "outlierPenalty": 180,
+    "exactYearBonus": 120,
+    "chineseAliasMap": {
+      "复联": "复仇者联盟",
+      "钢炼": "钢之炼金术师",
+      "权游": "权力的游戏"
+    }
+  },
+  "mediaParser": {
+    "documentaryKeywords": ["BBC", "NHK", "Discovery", "National Geographic", "NatGeo", "PBS", "CCTV", "纪录片", "探索频道", "国家地理", "行星", "地球脉动", "蓝色星球"],
+    "animeKeywords": ["新番", "番剧", "动漫", "OVA", "OAD", "BDRip", "VCB-Studio", "ANK-Raws", "Snow-Raws"],
+    "varietyKeywords": ["真人秀", "综艺", "脱口秀", "晚会", "演唱会", "第\\d+期"]
+  }
+}

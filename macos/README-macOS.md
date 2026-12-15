@@ -33,7 +33,7 @@ cd macos
 2. 检查并按需通过 Homebrew 安装 `mpv`（仅首次打包需要）；
 3. 编译 Apple Silicon `arm64` 原生 Release 二进制（无需 SwiftPM 联网下载依赖，约 10–20 秒）；
 4. 递归打包 `libmpv.2.dylib` 及所有依赖动态库进 `QuarkBox.app/Contents/Frameworks`，并完成 Apple Silicon 必需的 `codesign` 本地签名；
-5. 输出独立可分发的 **`dist/QuarkBox.app`** 与 **`dist/QuarkBox-2.0.0-mac-arm64.dmg`**（拖入「应用程序」后即可脱离 Homebrew 在任意 M1/M2/M3/M4 Mac 上独立运行）。
+5. 输出独立可分发的 **`dist/QuarkBox.app`** 与 **`dist/QuarkBox-2.1.0-mac-arm64.dmg`**（拖入「应用程序」后即可脱离 Homebrew 在任意 M1/M2/M3/M4 Mac 上独立运行）。
 
 ## 常用快捷键
 - `Space`：播放 / 暂停

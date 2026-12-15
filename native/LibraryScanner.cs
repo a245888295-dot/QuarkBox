@@ -42,7 +42,33 @@ namespace QuarkBoxNative
             if (h != null) h(State);
         }
 
-        public async Task StartScanAsync(List<ScanRoot> roots = null)
+        public static void MergeScanRootsIntoConfig(AppStore store, List<ScanRoot> extraRoots)
+        {
+            if (store == null || extraRoots == null || extraRoots.Count == 0) return;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in store.Config.ScanRoots)
+            {
+                string prov = string.IsNullOrEmpty(r.Provider) ? "quark" : r.Provider;
+                seen.Add(prov + ":" + r.Fid);
+            }
+            foreach (var r in extraRoots)
+            {
+                if (r == null || string.IsNullOrEmpty(r.Fid)) continue;
+                string prov = string.IsNullOrEmpty(r.Provider) ? "quark" : r.Provider;
+                if (seen.Add(prov + ":" + r.Fid))
+                    store.Config.ScanRoots.Add(r);
+            }
+        }
+
+        public async Task StartAppendScanAsync(List<ScanRoot> extraRoots)
+        {
+            if (State.Running || extraRoots == null || extraRoots.Count == 0) return;
+            MergeScanRootsIntoConfig(_store, extraRoots);
+            _store.SaveConfig();
+            await StartScanAsync(extraRoots, true).ConfigureAwait(false);
+        }
+
+        public async Task StartScanAsync(List<ScanRoot> roots = null, bool appendToLibrary = false)
         {
             if (State.Running) return;
             _cts = new CancellationTokenSource();
@@ -94,6 +120,8 @@ namespace QuarkBoxNative
                 // Self-healing metadata preservation + 100% permanent protection for ManualLocked items!
                 var oldByKey = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
                 var oldLockedByFid = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+                lock (_store.LibraryLock)
+                {
                 foreach (var old in _store.Library)
                 {
                     if (!string.IsNullOrEmpty(old.Key)) oldByKey[old.Key] = old;
@@ -102,6 +130,7 @@ namespace QuarkBoxNative
                         foreach (var of in old.Files)
                             if (!string.IsNullOrEmpty(of.Fid)) oldLockedByFid[of.Fid] = old;
                     }
+                }
                 }
                 foreach (var item in grouped)
                 {
@@ -122,6 +151,7 @@ namespace QuarkBoxNative
                         if (!string.IsNullOrWhiteSpace(prev.Title)) item.Title = prev.Title;
                         if (prev.Year.HasValue) item.Year = prev.Year;
                         if (!string.IsNullOrWhiteSpace(prev.Kind)) item.Kind = prev.Kind;
+                        if (!string.IsNullOrWhiteSpace(prev.Category)) item.Category = prev.Category;
                         item.Meta = prev.Meta;
                         item.Cover = prev.Cover;
                         item.CoverRemote = prev.CoverRemote;
@@ -130,6 +160,7 @@ namespace QuarkBoxNative
                         MetadataService.IsMetaConsistentWithLocal(item, prev.Meta))
                     {
                         item.Meta = prev.Meta;
+                        if (!string.IsNullOrWhiteSpace(prev.Category)) item.Category = prev.Category;
                         item.Cover = prev.Cover;
                         item.CoverRemote = prev.CoverRemote;
                         var seasons = new HashSet<int>();
@@ -142,8 +173,40 @@ namespace QuarkBoxNative
                     }
                 }
 
+                lock (_store.LibraryLock)
+                {
+                if (appendToLibrary && _store.Library.Count > 0)
+                {
+                    var newFids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var newKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var g in grouped)
+                    {
+                        if (!string.IsNullOrEmpty(g.Key)) newKeys.Add(g.Key);
+                        if (g.Files != null)
+                        {
+                            foreach (var gf in g.Files) if (!string.IsNullOrEmpty(gf.Fid)) newFids.Add(gf.Fid);
+                        }
+                    }
+                    var combined = new List<MediaItem>();
+                    foreach (var old in _store.Library)
+                    {
+                        bool overlap = (!string.IsNullOrEmpty(old.Key) && newKeys.Contains(old.Key));
+                        if (!overlap && old.Files != null)
+                        {
+                            foreach (var of in old.Files)
+                            {
+                                if (!string.IsNullOrEmpty(of.Fid) && newFids.Contains(of.Fid)) { overlap = true; break; }
+                            }
+                        }
+                        if (!overlap) combined.Add(old);
+                    }
+                    combined.AddRange(grouped);
+                    grouped = MergeDuplicateItemsByMeta(combined);
+                }
+
                 _store.Library.Clear();
                 _store.Library.AddRange(grouped);
+                }
                 _store.Config.LastScanAt = JsonHelper.NowMs();
                 _store.SaveLibrary();
                 _store.SaveConfig();
@@ -152,63 +215,19 @@ namespace QuarkBoxNative
                 var lu = LibraryUpdated;
                 if (lu != null) lu();
 
-                if (_store.Config.AutoMatch)
-                {
-                    var needMeta = grouped.FindAll(delegate(MediaItem x)
-                    {
-                        if (x.ManualLocked) return false;
-                        return x.Meta == null || !MetadataService.IsMetaConsistentWithLocal(x, x.Meta) || string.IsNullOrEmpty(_store.ResolveCoverLocalPath(x));
-                    });
-                    if (needMeta.Count > 0)
-                    {
-                        State.Phase = "metadata";
-                        State.MetadataTotal = needMeta.Count;
-                        State.MetadataDone = 0;
-                        Emit();
-
-                        for (int i = 0; i < needMeta.Count; i++)
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            var it = needMeta[i];
-                            if (it.Meta != null && !MetadataService.IsMetaConsistentWithLocal(it, it.Meta))
-                            {
-                                it.Title = !string.IsNullOrWhiteSpace(it.RawTitle) ? it.RawTitle : it.Title;
-                                it.Meta = null;
-                                it.Cover = "";
-                                it.CoverRemote = "";
-                            }
-                            State.Message = "正在精准匹配海报 (" + (i + 1) + "/" + needMeta.Count + ")：" + it.Title;
-                            Emit();
-                            try
-                            {
-                                await _meta.MatchAndApplyAsync(it, ct).ConfigureAwait(false);
-                            }
-                            catch { }
-                            State.MetadataDone = i + 1;
-                            Emit();
-                            _store.SaveLibrary();
-                            var lu2 = LibraryUpdated;
-                            if (lu2 != null) lu2();
-                        }
-                    }
-                }
-
-                // Post-metadata cross-folder & multi-season & sibling-mask deduplication
-                var deduped = MergeDuplicateItemsByMeta(grouped);
-                if (deduped.Count != grouped.Count)
-                {
-                    _store.Library.Clear();
-                    _store.Library.AddRange(deduped);
-                    _store.SaveLibrary();
-                    var lu3 = LibraryUpdated;
-                    if (lu3 != null) lu3();
-                }
+                var missing = _store.Config.AutoMatch ? FindMissing(grouped) : new List<MediaItem>();
+                if (missing.Count > 0)
+                    await ProcessMetadataAsync(missing, ct).ConfigureAwait(false);
+                else if (DeduplicateLibrary())
+                    SaveAndNotify();
+                int finalCount;
+                lock (_store.LibraryLock) { finalCount = _store.Library.Count; }
 
                 State.Running = false;
                 State.Phase = "done";
                 State.Message = noiseCount > 0
-                    ? ("已智能归类 " + deduped.Count + " 部影视（自动过滤 " + noiseCount + " 个花絮/非影视/碎片）")
-                    : ("已智能归类 " + deduped.Count + " 部影视作品");
+                    ? ("已智能归类 " + finalCount + " 部影视（自动过滤 " + noiseCount + " 个花絮/非影视/碎片）")
+                    : ("已智能归类 " + finalCount + " 部影视作品");
                 Emit();
             }
             catch (OperationCanceledException)
@@ -557,11 +576,13 @@ namespace QuarkBoxNative
                 e.Path = prefix + "/" + e.Name;
                 if (e.IsDir)
                 {
+                    if (string.Equals(e.Name, QuarkClient.SYNC_FOLDER_NAME, StringComparison.OrdinalIgnoreCase))
+                        continue;
                     State.Message = "正在扫描 (" + (provider == "115" ? "115" : "夸克") + ")：" + e.Name;
                     Emit();
                     await WalkDirAsync(provider, e.Fid, e.Path, visited, videos, subs, ct).ConfigureAwait(false);
                 }
-                else if (MediaParser.IsVideo(e.Name))
+                else if (MediaParser.IsVideoOrDisc(e.Name))
                 {
                     videos.Add(e);
                     State.FilesFound = videos.Count;
@@ -574,74 +595,212 @@ namespace QuarkBoxNative
             }
         }
 
-        public async Task<Tuple<int, int>> EnrichMissingAsync(CancellationToken ct = default(CancellationToken))
+        private List<MediaItem> FindMissing(List<MediaItem> items)
         {
-            if (State.Running) return Tuple.Create(0, 0);
-            var missing = _store.Library.FindAll(delegate(MediaItem x)
-            {
-                if (x.ManualLocked) return false;
-                return x.Meta == null || !MetadataService.IsMetaConsistentWithLocal(x, x.Meta) || string.IsNullOrEmpty(_store.ResolveCoverLocalPath(x));
-            });
-            if (missing.Count == 0) return Tuple.Create(0, 0);
+            return items.FindAll(x => !x.ManualLocked &&
+                (x.Meta == null || !MetadataService.IsMetaConsistentWithLocal(x, x.Meta) ||
+                 string.IsNullOrEmpty(_store.ResolveCoverLocalPath(x))));
+        }
 
-            State = new ScanProgressState
+        private bool DeduplicateLibrary()
+        {
+            lock (_store.LibraryLock)
             {
-                Running = true,
-                Phase = "metadata",
-                MetadataTotal = missing.Count,
-                MetadataDone = 0,
-                Message = "正在智能校验与补全海报…"
-            };
-            Emit();
+                var deduped = MergeDuplicateItemsByMeta(_store.Library);
+                if (deduped.Count == _store.Library.Count) return false;
+                _store.Library.Clear();
+                _store.Library.AddRange(deduped);
+                return true;
+            }
+        }
 
-            int matched = 0;
-            try
+        private void SaveAndNotify()
+        {
+            _store.SaveLibrary();
+            var updated = LibraryUpdated;
+            if (updated != null) updated();
+        }
+
+        private async Task RunPhaseAsync(List<MediaItem> items, int concurrency, bool coverOnly,
+            Action<MediaItem, bool> completed, CancellationToken ct)
+        {
+            using (var slots = new SemaphoreSlim(concurrency))
             {
-                for (int i = 0; i < missing.Count; i++)
+                Func<MediaItem, Task> process = async item =>
                 {
-                    ct.ThrowIfCancellationRequested();
-                    var it = missing[i];
-                    if (it.Meta != null && !MetadataService.IsMetaConsistentWithLocal(it, it.Meta))
-                    {
-                        it.Title = !string.IsNullOrWhiteSpace(it.RawTitle) ? it.RawTitle : it.Title;
-                        it.Meta = null;
-                        it.Cover = "";
-                        it.CoverRemote = "";
-                    }
-                    State.Message = "正在匹配海报 (" + (i + 1) + "/" + missing.Count + ")：" + it.Title;
-                    Emit();
+                    await slots.WaitAsync(ct).ConfigureAwait(false);
                     try
                     {
-                        if (await _meta.MatchAndApplyAsync(it, ct).ConfigureAwait(false))
+                        ct.ThrowIfCancellationRequested();
+                        bool ok = false;
+                        try
                         {
-                            matched++;
-                            _store.SaveLibrary();
-                            var lu = LibraryUpdated;
-                            if (lu != null) lu();
+                            if (!item.ManualLocked)
+                            {
+                                if (coverOnly)
+                                    ok = await _meta.EnsureCoverDownloadedAsync(item, ct).ConfigureAwait(false);
+                                else
+                                {
+                                    // Leave queued entries intact if the scan is cancelled.
+                                    if (item.Meta != null && !MetadataService.IsMetaConsistentWithLocal(item, item.Meta))
+                                    {
+                                        lock (_meta.LibraryWriteLock)
+                                        {
+                                            if (!item.ManualLocked)
+                                            {
+                                                if (!string.IsNullOrWhiteSpace(item.RawTitle)) item.Title = item.RawTitle;
+                                                item.Meta = null;
+                                                item.Cover = "";
+                                                item.CoverRemote = "";
+                                            }
+                                        }
+                                    }
+                                    ok = await _meta.MatchAndApplyAsync(item, ct, fastBatchMode: true).ConfigureAwait(false);
+                                }
+                            }
                         }
+                        catch (Exception ex)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            _store.Log("Metadata error: " + ex.Message);
+                        }
+                        completed(item, ok);
                     }
-                    catch { }
-                    State.MetadataDone = i + 1;
+                    finally { slots.Release(); }
+                };
+                await Task.WhenAll(items.ConvertAll(item => process(item))).ConfigureAwait(false);
+            }
+        }
+
+        private async Task<int> ProcessMetadataAsync(List<MediaItem> missing, CancellationToken ct)
+        {
+            State.Phase = "metadata";
+            State.MetadataTotal = missing.Count;
+            State.MetadataDone = 0;
+            State.Message = "正在智能校验与补全海报…";
+            Emit();
+
+            int matched = 0, pending = 0;
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            bool finished = false;
+            var sync = _meta.LibraryWriteLock;
+            Action flush = delegate
+            {
+                SaveAndNotify();
+                pending = 0;
+                elapsed.Restart();
+            };
+            _meta.BeginSessionMemo();
+            Timer timer = null;
+            timer = new Timer(delegate
+            {
+                lock (sync)
+                {
+                    if (finished || pending == 0) return;
+                    long remaining = 800 - elapsed.ElapsedMilliseconds;
+                    if (remaining > 0)
+                    {
+                        timer.Change((int)remaining, Timeout.Infinite);
+                        return;
+                    }
+                    try { flush(); }
+                    catch (Exception ex) { _store.Log("Metadata save error: " + ex.Message); }
+                }
+            }, null, Timeout.Infinite, Timeout.Infinite);
+            using (timer)
+            {
+                try
+                {
+                    var covers = new List<MediaItem>();
+                    var searches = new List<MediaItem>();
+                    foreach (var item in missing)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (MetadataService.RemotePoster(item).Length > 0 &&
+                            MetadataService.IsMetaConsistentWithLocal(item, item.Meta)) covers.Add(item);
+                        else searches.Add(item);
+                    }
+
+                    bool tmdb = _store.Config.PreferTmdbScraper && !string.IsNullOrWhiteSpace(_store.Config.TmdbApiKey);
+                    string phase = "正在补全本地海报";
+                    Action<MediaItem, bool> completed = delegate(MediaItem item, bool ok)
+                    {
+                        lock (sync)
+                        {
+                            if (ok) matched++;
+                            int done = ++State.MetadataDone;
+                            State.Message = phase + " (" + done + "/" + missing.Count + ")：" + item.Title;
+                            pending++;
+                            try
+                            {
+                                long remaining = 800 - elapsed.ElapsedMilliseconds;
+                                if (pending >= 4 || remaining <= 0) flush();
+                                else if (pending == 1) timer.Change((int)remaining, Timeout.Infinite);
+                            }
+                            catch (Exception ex)
+                            {
+                                _store.Log("Metadata flush error: " + ex.Message);
+                            }
+                            Emit();
+                        }
+                    };
+
+                    await RunPhaseAsync(covers, 8, true, completed, ct).ConfigureAwait(false);
+                    phase = tmdb ? "TMDB 并发刮削" : "正在精准匹配海报";
+                    await RunPhaseAsync(searches, tmdb ? 8 : 4, false, completed, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    lock (sync) DeduplicateLibrary();
+                    return matched;
+                }
+                finally
+                {
+                    lock (sync)
+                    {
+                        finished = true;
+                        _meta.ClearSessionMemo();
+                        try { SaveAndNotify(); }
+                        catch (Exception ex) { _store.Log("Metadata final save error: " + ex.Message); }
+                    }
+                }
+            }
+        }
+
+        public Task<Tuple<int, int>> EnrichMissingAsync(CancellationToken ct = default(CancellationToken))
+        {
+            return EnrichUnmatchedAsync(ct);
+        }
+
+        public async Task<Tuple<int, int>> EnrichUnmatchedAsync(CancellationToken ct = default(CancellationToken))
+        {
+            if (State.Running) return Tuple.Create(0, 0);
+            List<MediaItem> missing;
+            lock (_store.LibraryLock) { missing = FindMissing(_store.Library); }
+            if (missing.Count == 0) return Tuple.Create(0, 0);
+
+            State = new ScanProgressState { Running = true };
+            int matched = 0;
+            using (var source = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                _cts = source;
+                try
+                {
+                    matched = await ProcessMetadataAsync(missing, source.Token).ConfigureAwait(false);
+                    return Tuple.Create(matched, missing.Count);
+                }
+                finally
+                {
+                    _cts = null;
+                    var sync = _meta.LibraryWriteLock;
+                    lock (sync)
+                    {
+                        State.Running = false;
+                        State.Phase = source.IsCancellationRequested ? "cancelled" : "done";
+                        State.Message = source.IsCancellationRequested ? "已取消补全" :
+                            matched > 0 ? ("已匹配 " + matched + " 张影视海报") : "海报检查完成";
+                    }
                     Emit();
                 }
-                var deduped = MergeDuplicateItemsByMeta(_store.Library);
-                if (deduped.Count != _store.Library.Count)
-                {
-                    _store.Library.Clear();
-                    _store.Library.AddRange(deduped);
-                    _store.SaveLibrary();
-                    var lu2 = LibraryUpdated;
-                    if (lu2 != null) lu2();
-                }
             }
-            finally
-            {
-                State.Running = false;
-                State.Phase = "done";
-                State.Message = matched > 0 ? ("已匹配 " + matched + " 张影视海报") : "海报检查完成";
-                Emit();
-            }
-            return Tuple.Create(matched, missing.Count);
         }
     }
 }

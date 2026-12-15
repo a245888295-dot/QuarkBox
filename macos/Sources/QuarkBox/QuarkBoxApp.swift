@@ -145,6 +145,9 @@ struct RootShellView: View {
         .sheet(item: $app.availableUpdate) { info in
             UpdatePromptSheet(info: info).environmentObject(app)
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            app.checkUpdateOnForegroundIfNeeded()
+        }
     }
 
     private var floatingTopBar: some View {
@@ -176,6 +179,15 @@ struct RootShellView: View {
             .padding(.leading, 10)
 
             Spacer()
+
+            if let upd = app.latestDetectedUpdate, upd.hasUpdate {
+                Button {
+                    app.availableUpdate = upd
+                } label: {
+                    Label("新版本 v\(upd.latestVersion)", systemImage: "arrow.down.circle.fill")
+                }
+                .buttonStyle(PrimaryAmberButtonStyle(compact: true))
+            }
 
             if app.scanProgress.running {
                 HStack(spacing: 8) {

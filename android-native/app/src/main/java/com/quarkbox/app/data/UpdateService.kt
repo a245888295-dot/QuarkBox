@@ -10,6 +10,7 @@ import com.quarkbox.app.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import okhttp3.CacheControl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -17,6 +18,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
@@ -32,7 +34,8 @@ data class AppUpdateInfo(
     val assetUrl: String,
     val assetSize: Long,
     val sha256Url: String,
-    val hasUpdate: Boolean
+    val hasUpdate: Boolean,
+    val source: String = ""
 )
 
 data class UpdateDownloadProgress(
@@ -45,13 +48,17 @@ data class UpdateDownloadProgress(
 object UpdateService {
     private const val REPO_URL = "https://github.com/hongyanmo/QuarkBox"
     private const val LATEST_API_URL = "https://api.github.com/repos/hongyanmo/QuarkBox/releases/latest"
-    private const val LIST_API_URL = "https://api.github.com/repos/hongyanmo/QuarkBox/releases?per_page=1"
-    private val SEMVER_REGEX = Regex("""v?(\d+\.\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+    private const val LIST_API_URL = "https://api.github.com/repos/hongyanmo/QuarkBox/releases?per_page=10"
+    private const val WEB_LATEST_URL = "https://github.com/hongyanmo/QuarkBox/releases/latest"
+    private const val CDN_PRIMARY_URL = "https://cdn.jsdelivr.net/gh/hongyanmo/QuarkBox@main/release-manifest.json"
+    private const val CDN_MIRROR_URL = "https://fastly.jsdelivr.net/gh/hongyanmo/QuarkBox@main/release-manifest.json"
+    private val SEMVER_REGEX = Regex("""(?:^|[^a-zA-Z0-9])v?(\d+\.\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+    private val HTML_ASSET_REGEX = Regex("""href="(/hongyanmo/QuarkBox/releases/download/[^"]+)"""", RegexOption.IGNORE_CASE)
     private val SHA_LINE_REGEX = Regex("""^([0-9a-fA-F]{64})\s+\*?(.+)$""")
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(18, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
@@ -59,40 +66,164 @@ object UpdateService {
             .build()
     }
 
-    private fun newRequest(url: String): Request {
-        return Request.Builder()
+    private fun newRequest(url: String, githubApi: Boolean = false): Request {
+        val b = Request.Builder()
             .url(url)
+            .cacheControl(CacheControl.FORCE_NETWORK)
             .header("User-Agent", "QuarkBox-Android/${BuildConfig.VERSION_NAME}")
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .build()
+            .header("Cache-Control", "no-cache, no-store")
+            .header("Pragma", "no-cache")
+        if (githubApi) {
+            b.header("Accept", "application/vnd.github+json")
+            b.header("X-GitHub-Api-Version", "2022-11-28")
+        }
+        return b.build()
     }
 
     suspend fun checkForUpdate(currentVersion: String = BuildConfig.VERSION_NAME): AppUpdateInfo =
         withContext(Dispatchers.IO) {
-            val releaseObj = fetchLatestReleaseJson()
-            parseRelease(releaseObj, currentVersion)
+            val errors = ArrayList<String>()
+
+            // Stage 1 (Primary): GitHub Web redirect + expanded_assets HTML (zero REST API rate limit)
+            runCatching { fetchViaGitHubWeb(currentVersion) }
+                .onSuccess { return@withContext it }
+                .onFailure { errors.add("web:${it.message}") }
+
+            // Stage 2: Mainland-friendly CDN manifest fallback
+            runCatching { fetchViaCdnManifest(currentVersion) }
+                .onSuccess { return@withContext it }
+                .onFailure { errors.add("cdn:${it.message}") }
+
+            // Stage 3 (Last resort): GitHub Releases List/Latest API
+            runCatching { fetchViaGitHubApi(currentVersion) }
+                .onSuccess { return@withContext it }
+                .onFailure { errors.add("api:${it.message}") }
+
+            val rateLimited = errors.any { it.contains("403") }
+            if (rateLimited) {
+                error("暂时无法连接更新服务器（网络受限或 GitHub 接口限流），请稍后重试或前往发布页手动检查")
+            }
+            error("暂时无法连接更新服务器，请检查网络或代理后重试")
         }
 
-    private fun fetchLatestReleaseJson(): JSONObject {
-        httpClient.newCall(newRequest(LATEST_API_URL)).execute().use { resp ->
+    private fun fetchViaGitHubApi(currentVersion: String): AppUpdateInfo {
+        httpClient.newCall(newRequest(LIST_API_URL, githubApi = true)).execute().use { resp ->
             if (resp.isSuccessful) {
                 val body = resp.body?.string().orEmpty()
-                if (body.isBlank()) error("GitHub 返回了空响应")
-                return JSONObject(body)
-            }
-            if (resp.code != 404) {
+                val arr = JSONArray(body)
+                val picked = pickLatestRelease(arr, currentVersion)
+                if (picked != null) return picked.copy(source = "github-api")
+            } else if (resp.code != 404) {
                 error("GitHub 接口返回 HTTP ${resp.code}")
             }
         }
 
-        httpClient.newCall(newRequest(LIST_API_URL)).execute().use { resp ->
+        httpClient.newCall(newRequest(LATEST_API_URL, githubApi = true)).execute().use { resp ->
             if (!resp.isSuccessful) error("GitHub 接口返回 HTTP ${resp.code}")
             val body = resp.body?.string().orEmpty()
-            val arr = JSONArray(body)
-            if (arr.length() == 0) error("仓库暂未发布任何 Release 版本")
-            return arr.getJSONObject(0)
+            if (body.isBlank()) error("GitHub 返回了空响应")
+            return parseRelease(JSONObject(body), currentVersion).copy(source = "github-api-latest")
         }
+    }
+
+    private fun fetchViaGitHubWeb(currentVersion: String): AppUpdateInfo {
+        val tag: String
+        val req = newRequest(WEB_LATEST_URL, githubApi = false)
+            .newBuilder()
+            .header("Accept", "text/html,application/xhtml+xml")
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("GitHub Web 返回 HTTP ${resp.code}")
+            val seg = resp.request.url.pathSegments.lastOrNull { it.isNotBlank() }.orEmpty()
+            tag = runCatching { URLDecoder.decode(seg, "UTF-8") }.getOrDefault(seg)
+        }
+        if (tag.isBlank() || tag.equals("latest", ignoreCase = true) || tag.equals("releases", ignoreCase = true)) {
+            error("未从 GitHub 页面解析到最新标签")
+        }
+
+        val expandedUrl = "$REPO_URL/releases/expanded_assets/${Uri.encode(tag)}"
+        val expReq = newRequest(expandedUrl, githubApi = false)
+            .newBuilder()
+            .header("Accept", "text/html")
+            .build()
+        val html = httpClient.newCall(expReq).execute().use { resp ->
+            if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+        }
+        return parseExpandedAssetsHtml(tag, html, currentVersion)
+    }
+
+    private fun fetchViaCdnManifest(currentVersion: String): AppUpdateInfo {
+        var lastEx: Throwable? = null
+        for (url in listOf(CDN_PRIMARY_URL, CDN_MIRROR_URL)) {
+            val res = runCatching {
+                httpClient.newCall(newRequest(url, githubApi = false)).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CDN manifest HTTP ${resp.code}")
+                    val body = resp.body?.string().orEmpty()
+                    if (body.isBlank()) error("CDN manifest 为空")
+                    val info = parseRelease(JSONObject(body), currentVersion)
+                    if (info.latestVersion.isBlank()) error("CDN manifest 缺少版本号")
+                    info.copy(source = "cdn-mirror")
+                }
+            }
+            if (res.isSuccess) return res.getOrThrow()
+            lastEx = res.exceptionOrNull()
+        }
+        throw (lastEx ?: IllegalStateException("CDN 更新源不可用"))
+    }
+
+    fun pickLatestRelease(arr: JSONArray, currentVersion: String = BuildConfig.VERSION_NAME): AppUpdateInfo? {
+        var best: AppUpdateInfo? = null
+        var bestPublished = ""
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            if (obj.optBoolean("draft", false) || obj.optBoolean("prerelease", false)) continue
+            val cand = parseRelease(obj, currentVersion)
+            if (cand.latestVersion.isBlank()) continue
+            val pub = obj.optString("published_at", "")
+            val curBest = best
+            if (curBest == null) {
+                best = cand
+                bestPublished = pub
+                continue
+            }
+            val cmp = compareVersions(cand.latestVersion, curBest.latestVersion)
+            if (cmp > 0 || (cmp == 0 && pub > bestPublished)) {
+                best = cand
+                bestPublished = pub
+            }
+        }
+        return best
+    }
+
+    fun parseExpandedAssetsHtml(tag: String, html: String, currentVersion: String = BuildConfig.VERSION_NAME): AppUpdateInfo {
+        val assetsArr = JSONArray()
+        val seen = HashSet<String>(StringComparerHolder.emptySet)
+        if (html.isNotBlank()) {
+            for (m in HTML_ASSET_REGEX.findAll(html)) {
+                val relPath = m.groupValues[1]
+                val key = relPath.lowercase()
+                if (!seen.add(key)) continue
+                val rawName = relPath.substringAfterLast('/')
+                val name = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+                assetsArr.put(JSONObject().apply {
+                    put("name", name)
+                    put("browser_download_url", "https://github.com$relPath")
+                    put("size", 0L)
+                })
+            }
+        }
+        val root = JSONObject().apply {
+            put("tag_name", tag)
+            put("name", "QuarkBox $tag")
+            put("body", "")
+            put("html_url", "$REPO_URL/releases/tag/${Uri.encode(tag)}")
+            put("assets", assetsArr)
+        }
+        return parseRelease(root, currentVersion).copy(source = "github-web")
+    }
+
+    private object StringComparerHolder {
+        val emptySet = emptyList<String>()
     }
 
     fun parseRelease(obj: JSONObject, currentVersion: String = BuildConfig.VERSION_NAME): AppUpdateInfo {
@@ -126,10 +257,10 @@ object UpdateService {
         val assetUrl = apkAsset?.optString("browser_download_url", "").orEmpty()
         val assetSize = apkAsset?.optLong("size", 0L) ?: 0L
 
-        // Prefer version embedded in the Android APK asset filename, fallback to release tag
-        val latestVersion = extractVersion(assetName)
-            .ifBlank { extractVersion(tagName) }
-            .ifBlank { tagName.trimStart('v', 'V') }
+        // Prefer release tag semver first, fallback to Android APK asset filename semver
+        val latestVersion = extractVersion(tagName)
+            .ifBlank { extractVersion(assetName) }
+            .ifBlank { tagName.trimStart('v', 'V', ' ') }
 
         val hasUpdate = latestVersion.isNotBlank() && compareVersions(latestVersion, currentVersion) > 0
 

@@ -13,6 +13,7 @@
  */
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
@@ -21,7 +22,7 @@ const NATIVE_DIR = path.join(ROOT, 'native');
 const OUT_ROOT = path.join(ROOT, 'release');
 const STAGE = path.join(OUT_ROOT, 'QuarkBox-Native');
 const STAGE_NAME = 'QuarkBox-Native';
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 
 const FW_DIR = path.join(
   process.env.SystemRoot || 'C:\\Windows',
@@ -84,6 +85,14 @@ function main() {
     .map((f) => path.join(NATIVE_DIR, f));
 
   const outExe = path.join(STAGE, 'QuarkBox.exe');
+  const assemblyInfoPath = path.join(os.tmpdir(), 'QuarkBox.AssemblyInfo.' + process.pid + '.cs');
+  const assemblyInfo = [
+    'using System.Reflection;',
+    '[assembly: AssemblyVersion("2.1.0.0")]',
+    '[assembly: AssemblyFileVersion("2.1.0.0")]',
+    '[assembly: AssemblyInformationalVersion("2.1.0")]'
+  ].join('\r\n') + '\r\n';
+  fs.writeFileSync(assemblyInfoPath, assemblyInfo, 'utf8');
   const args = [
     '/nologo',
     '/target:winexe',
@@ -103,11 +112,17 @@ function main() {
     '/reference:System.IO.Compression.dll',
     '/reference:System.IO.Compression.FileSystem.dll',
     `/win32icon:${path.join(ROOT, 'assets', 'icon.ico')}`,
+    assemblyInfoPath,
     ...sources
   ];
 
   log(`编译 ${sources.length} 个 C# 源文件…`);
-  const res = spawnSync(CSC, args, { encoding: 'utf8' });
+  let res;
+  try {
+    res = spawnSync(CSC, args, { encoding: 'utf8' });
+  } finally {
+    try { fs.rmSync(assemblyInfoPath, { force: true }); } catch {}
+  }
   if (res.stdout && res.stdout.trim()) console.log(res.stdout.trim());
   if (res.stderr && res.stderr.trim()) console.error(res.stderr.trim());
   if (res.error) throw res.error;
@@ -116,15 +131,20 @@ function main() {
   }
   log(`  QuarkBox.exe  ${(fs.statSync(outExe).size / 1024).toFixed(0)} KB`);
 
-  // 复制 libmpv-2.dll 原生视频引擎
+  // 复制 libmpv-2.dll 原生视频引擎与共享规则 rules.json
   const destDll = path.join(STAGE, 'libmpv-2.dll');
   fs.copyFileSync(LIBMPV_CACHE, destDll);
   log(`  libmpv-2.dll  ${(fs.statSync(destDll).size / 1024 / 1024).toFixed(1)} MB`);
 
+  const srcRules = path.join(ROOT, 'shared', 'rules.json');
+  if (fs.existsSync(srcRules)) {
+    fs.copyFileSync(srcRules, path.join(STAGE, 'rules.json'));
+  }
+
   // 写入简洁说明
   const readme = `QuarkBox ${VERSION} · 纯原生双网盘私人影院（Windows x64）
 
-架构与 v2.0.0 核心特性
+架构与 v2.1.0 核心特性
 ----------------------
 - 100% 原生 Windows 应用（WPF DirectX 界面 + libmpv 硬件解码引擎），零浏览器内核、零 Node.js
 - 夸克网盘 + 115 网盘双云深度联动，同片跨云自动合并去重，详情页一键切换片源
@@ -154,13 +174,23 @@ function main() {
   // 压缩纯净分发包（不含个人 userdata）
   const zipPath = path.join(OUT_ROOT, `QuarkBox-${VERSION}-win-x64-native.zip`);
   fs.rmSync(zipPath, { force: true });
-  const tarExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
   log('正在压缩分发包…');
-  const z = spawnSync(tarExe, ['-a', '-c', '-f', zipPath, '-C', OUT_ROOT, STAGE_NAME], {
-    encoding: 'utf8'
-  });
+  const psScript = [
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+    '$stage = $env:QB_ZIP_STAGE',
+    '$zip = $env:QB_ZIP_PATH',
+    '[System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [System.IO.Compression.CompressionLevel]::Optimal, $true, [System.Text.Encoding]::UTF8)'
+  ].join('; ');
+  const z = spawnSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', psScript],
+    {
+      encoding: 'utf8',
+      env: Object.assign({}, process.env, { QB_ZIP_STAGE: STAGE, QB_ZIP_PATH: zipPath })
+    }
+  );
   if (z.status !== 0) {
-    log('警告：压缩失败：' + (z.stderr || z.error));
+    log('警告：压缩失败：' + (z.stderr || z.stdout || z.error));
   } else {
     log(`  ${path.basename(zipPath)}  ${(fs.statSync(zipPath).size / 1024 / 1024).toFixed(1)} MB`);
   }

@@ -90,6 +90,21 @@ class AppStore(context: Context) {
         }
     }
 
+    fun removeMediaItem(itemId: String) {
+        if (itemId.isBlank()) return
+        synchronized(lock) {
+            val next = _library.value.filterNot { it.id == itemId }
+            _library.value = next
+            saveLibrary(next)
+            if (_progress.value.containsKey(itemId)) {
+                val pNext = _progress.value.toMutableMap()
+                pNext.remove(itemId)
+                _progress.value = pNext
+                writeProgress(pNext)
+            }
+        }
+    }
+
     fun findMediaItem(itemId: String): MediaItem? = _library.value.firstOrNull { it.id == itemId }
 
     fun saveProgress(entry: WatchProgress) {
@@ -189,7 +204,13 @@ class AppStore(context: Context) {
             autoMatch = o.optBoolean("autoMatch", true),
             smartIntentFilter = o.optBoolean("smartIntentFilter", true),
             preferOriginalStream = o.optBoolean("preferOriginalStream", false),
-            lastScanAt = o.optLong("lastScanAt", 0L)
+            lastScanAt = o.optLong("lastScanAt", 0L),
+            tmdbApiKey = o.optString("tmdbApiKey", ""),
+            tmdbApiBase = o.optString("tmdbApiBase", "https://api.tmdb.org/3").ifBlank { "https://api.tmdb.org/3" },
+            tmdbImageBase = o.optString("tmdbImageBase", "https://image.tmdb.org/t/p/w500").ifBlank { "https://image.tmdb.org/t/p/w500" },
+            preferTmdbScraper = o.optBoolean("preferTmdbScraper", true),
+            autoCloudSync = o.optBoolean("autoCloudSync", true),
+            lastCloudSyncAt = o.optLong("lastCloudSyncAt", 0L)
         )
     }
 
@@ -206,6 +227,12 @@ class AppStore(context: Context) {
             put("smartIntentFilter", cfg.smartIntentFilter)
             put("preferOriginalStream", cfg.preferOriginalStream)
             put("lastScanAt", cfg.lastScanAt)
+            put("tmdbApiKey", cfg.tmdbApiKey)
+            put("tmdbApiBase", cfg.tmdbApiBase.ifBlank { "https://api.tmdb.org/3" })
+            put("tmdbImageBase", cfg.tmdbImageBase.ifBlank { "https://image.tmdb.org/t/p/w500" })
+            put("preferTmdbScraper", cfg.preferTmdbScraper)
+            put("autoCloudSync", cfg.autoCloudSync)
+            put("lastCloudSyncAt", cfg.lastCloudSyncAt)
         }
         writeAtomic(configFile, o.toString())
     }

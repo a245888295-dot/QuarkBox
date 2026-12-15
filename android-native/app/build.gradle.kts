@@ -21,8 +21,8 @@ android {
         applicationId = "com.quarkbox.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 27
-        versionName = "2.0.0"
+        versionCode = 28
+        versionName = "2.1.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -114,13 +114,14 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // Media3 (ExoPlayer) + HLS + OkHttp custom header DataSource
-    val media3Version = "1.4.1"
+    // Media3 (ExoPlayer) + HLS + OkHttp + Jellyfin FFmpeg Audio Decoder (AC3/EAC3/DTS/TrueHD/FLAC)
+    val media3Version = "1.5.0"
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
     implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
     implementation("androidx.media3:media3-common:$media3Version")
+    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.5.0+1")
 
     // Networking, Coroutines, Image loading, QR code generation
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

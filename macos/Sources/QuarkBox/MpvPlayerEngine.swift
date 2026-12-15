@@ -3,6 +3,7 @@ import SwiftUI
 import QuartzCore
 import OpenGL.GL3
 import CLibMpvBridge
+import QuarkBoxCore
 
 private func mpvRenderUpdateCallback(_ ctx: UnsafeMutableRawPointer?) {
     guard let ctx = ctx else { return }
@@ -12,6 +13,7 @@ private func mpvRenderUpdateCallback(_ ctx: UnsafeMutableRawPointer?) {
 
 public final class MpvOpenGLLayer: CAOpenGLLayer {
     private let renderLock = NSLock()
+    private let drawLock = NSLock()
     fileprivate var mpvHandle: UnsafeMutableRawPointer?
     private var renderContext: UnsafeMutableRawPointer?
     private var isTearingDown = false
@@ -43,6 +45,8 @@ public final class MpvOpenGLLayer: CAOpenGLLayer {
     }
 
     public func shutdownRenderContext() {
+        drawLock.lock()
+        defer { drawLock.unlock() }
         renderLock.lock()
         isTearingDown = true
         let rc = renderContext
@@ -128,6 +132,8 @@ public final class MpvOpenGLLayer: CAOpenGLLayer {
         forLayerTime t: CFTimeInterval,
         displayTime ts: UnsafePointer<CVTimeStamp>?
     ) {
+        drawLock.lock()
+        defer { drawLock.unlock() }
         CGLLockContext(ctx)
         CGLSetCurrentContext(ctx)
 
@@ -279,9 +285,13 @@ public final class MpvPlayerEngine: ObservableObject {
         setOption("user-agent", QuarkClient.webUA)
         setOption("referrer", "https://pan.quark.cn/")
         setOption("cache", "yes")
-        setOption("demuxer-max-bytes", "128MiB")
-        setOption("demuxer-max-back-bytes", "32MiB")
-        setOption("network-timeout", "30")
+        setOption("demuxer-max-bytes", "512MiB")
+        setOption("demuxer-max-back-bytes", "64MiB")
+        setOption("demuxer-readahead-secs", "240")
+        setOption("cache-secs", "240")
+        setOption("cache-pause-wait", "3")
+        setOption("network-timeout", "45")
+        setOption("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
         setOption("tls-verify", "no")
 
         // Native libass + PGS embedded & external Chinese subtitle rendering
@@ -294,14 +304,18 @@ public final class MpvPlayerEngine: ObservableObject {
         setOption("sub-font", "PingFang SC")
         setOption("sub-font-size", "46")
         setOption("sub-bold", "yes")
-        setOption("sub-border-size", "2.4")
+        setOption("sub-back-color", "#00000000")
+        setOption("sub-border-style", "outline-and-shadow")
+        setOption("sub-border-size", "2.0")
         setOption("sub-border-color", "#CC000000")
-        setOption("sub-shadow-offset", "1.4")
-        setOption("sub-shadow-color", "#88000000")
+        setOption("sub-shadow-offset", "1.0")
+        setOption("sub-shadow-color", "#80000000")
         setOption("sub-margin-y", "48")
         setOption("sub-codepage", "gb18030")
         setOption("slang", "zh,chi,chs,cht,sc,tc,zho,cmn,en,eng")
         setOption("alang", "zh,chi,cmn,en,eng")
+        setOption("audio-channels", "auto-safe")
+        setOption("reset-on-next-file", "aid")
 
         let rc = qb_mpv_initialize(handle)
         if rc < 0 {
@@ -368,14 +382,15 @@ public final class MpvPlayerEngine: ObservableObject {
 
     public func loadMedia(url: String, startSeconds: Double = 0) {
         guard isReady, !url.isEmpty else { return }
+        resetAudioTrack()
         if startSeconds > 2 {
             let opt = String(format: "start=%.2f", startSeconds)
-            let res = command(["loadfile", url, "replace", "-1", opt], asyncCall: true)
+            let res = command(["loadfile", url, "replace", "-1", opt])
             if res < 0 {
-                command(["loadfile", url, "replace", opt], asyncCall: true)
+                command(["loadfile", url, "replace"])
             }
         } else {
-            command(["loadfile", url, "replace"], asyncCall: true)
+            command(["loadfile", url, "replace"])
         }
         setPaused(false)
     }
@@ -385,8 +400,31 @@ public final class MpvPlayerEngine: ObservableObject {
         command(["stop"])
     }
 
+    @discardableResult
+    public func captureRawVideoFrame(to outputPath: String) -> Bool {
+        guard isReady, !outputPath.isEmpty else { return false }
+        let fm = FileManager.default
+        let dir = (outputPath as NSString).deletingLastPathComponent
+        if !dir.isEmpty {
+            try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        }
+        if fm.fileExists(atPath: outputPath) {
+            try? fm.removeItem(atPath: outputPath)
+        }
+        let rc = command(["screenshot-to-file", outputPath, "video"])
+        return rc >= 0 && fm.fileExists(atPath: outputPath)
+    }
+
+    public func removeExternalSubtitles() {
+        guard isReady else { return }
+        for t in getTracks() where t.type == "sub" && t.external {
+            command(["sub-remove", "\(t.id)"])
+        }
+    }
+
     public func addSubtitle(localPath: String, select: Bool = true) {
         guard isReady, FileManager.default.fileExists(atPath: localPath) else { return }
+        setPropertyString("secondary-sid", "no")
         // Avoid stacking duplicate external subtitle tracks if already attached to current stream
         if let existing = getTracks().first(where: {
             $0.type == "sub" && $0.external && $0.externalFilename.caseInsensitiveCompare(localPath) == .orderedSame
@@ -398,11 +436,15 @@ public final class MpvPlayerEngine: ObservableObject {
             return
         }
         command(["sub-add", localPath, select ? "select" : "auto"])
-        if select { setSubVisible(true) }
+        if select {
+            setPropertyString("secondary-sid", "no")
+            setSubVisible(true)
+        }
     }
 
     public func setSubTrack(_ id: Int) {
         guard isReady else { return }
+        setPropertyString("secondary-sid", "no")
         if id <= 0 {
             setPropertyString("sid", "no")
         } else {
@@ -423,9 +465,41 @@ public final class MpvPlayerEngine: ObservableObject {
         setPropertyDouble("sub-delay", delay)
     }
 
+    public func setSubPos(_ pos: Double) {
+        let clamped = max(5.0, min(100.0, pos))
+        setPropertyDouble("sub-pos", clamped)
+    }
+
+    static func normalizedSubAlignX(_ align: String) -> String {
+        switch align.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "left": return "left"
+        case "right": return "right"
+        default: return "center"
+        }
+    }
+
+    public func setSubAlignX(_ align: String) {
+        let normalized = Self.normalizedSubAlignX(align)
+        setPropertyString("sub-align-x", normalized)
+    }
+
+    public func setSubAssOverride(_ mode: String) {
+        setPropertyString("sub-ass-override", mode)
+    }
+
     public func setAudioTrack(_ id: Int) {
         guard isReady, id > 0 else { return }
         setPropertyString("aid", "\(id)")
+    }
+
+    public func resetAudioTrack() {
+        guard isReady else { return }
+        setPropertyString("aid", "auto")
+    }
+
+    public func setAudioChannels(_ channels: String) {
+        guard isReady, !channels.isEmpty else { return }
+        setPropertyString("audio-channels", channels)
     }
 
     public func setPaused(_ paused: Bool) {

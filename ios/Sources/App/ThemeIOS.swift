@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import CoreImage.CIFilterBuiltins
+import QuarkBoxCore
 
 public enum CinemaTheme {
     public static let bg = Color(hex: 0x090A0F)

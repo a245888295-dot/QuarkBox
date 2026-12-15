@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -37,6 +39,14 @@ namespace QuarkBoxNative
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.12.1 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch";
         private const string PC_API = "https://drive-pc.quark.cn/1/clouddrive";
         private const string PAN_API = "https://pan.quark.cn";
+        public const string SYNC_FOLDER_NAME = "QuarkBox同步";
+        public const string SYNC_FILE_NAME = "library_sync_v1.json";
+
+        public string ApiBaseOverride = "";
+        private string EffectivePcApi()
+        {
+            return !string.IsNullOrEmpty(ApiBaseOverride) ? ApiBaseOverride.TrimEnd('/') : PC_API;
+        }
 
         private readonly AppStore _store;
         private readonly HttpClient _http;
@@ -320,7 +330,7 @@ namespace QuarkBoxNative
                     { "fetch_all_file", "1" },
                     { "fetch_risk_file_name", "1" }
                 };
-                var json = await RequestJsonAsync(PC_API + "/file/sort", HttpMethod.Get, q, null, ct).ConfigureAwait(false);
+                var json = await RequestJsonAsync(EffectivePcApi() + "/file/sort", HttpMethod.Get, q, null, ct).ConfigureAwait(false);
                 var data = JsonHelper.Dict(json, "data");
                 var meta = JsonHelper.Dict(json, "metadata");
                 var list = JsonHelper.List(data, "list");
@@ -479,7 +489,7 @@ namespace QuarkBoxNative
             }
             var body = new Dictionary<string, object> { { "fids", new[] { fid } } };
             // Quark rejects /file/download for large movies with code 23018 ("download file size limit") unless PC Client UA is used!
-            var json = await RequestJsonAsync(PC_API + "/file/download", HttpMethod.Post, null, body, ct, PC_CLIENT_UA).ConfigureAwait(false);
+            var json = await RequestJsonAsync(EffectivePcApi() + "/file/download", HttpMethod.Post, null, body, ct, PC_CLIENT_UA).ConfigureAwait(false);
             var list = JsonHelper.List(json, "data");
             string url = list.Count > 0 ? JsonHelper.Str(list[0] as Dictionary<string, object>, "download_url") : "";
             if (string.IsNullOrEmpty(url)) throw new Exception("无法获取文件下载地址");
@@ -513,6 +523,313 @@ namespace QuarkBoxNative
                     string saved = _store.SaveSubtitleUtf8(sub.Fid, sub.Name, bytes);
                     sub.LocalPath = saved;
                     return saved;
+                }
+            }
+        }
+
+        /* ==================== Cloud Sync Folder & File Transfer ==================== */
+
+        private static string ComputeHexMd5(byte[] data)
+        {
+            using (var md5 = MD5.Create())
+            {
+                byte[] hash = md5.ComputeHash(data);
+                var sb = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
+        private static string ComputeHexSha1(byte[] data)
+        {
+            using (var sha = SHA1.Create())
+            {
+                byte[] hash = sha.ComputeHash(data);
+                var sb = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
+        private static string ComputeBase64Md5(byte[] data)
+        {
+            using (var md5 = MD5.Create())
+            {
+                return Convert.ToBase64String(md5.ComputeHash(data));
+            }
+        }
+
+        private static string BuildOssTargetUrl(string uploadUrl, string bucket, string objKey)
+        {
+            string u = (uploadUrl ?? "").Trim().TrimEnd('/');
+            string key = (objKey ?? "").TrimStart('/');
+            if (u.StartsWith("http://127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                u.StartsWith("http://localhost", StringComparison.OrdinalIgnoreCase))
+            {
+                return u + "/" + key;
+            }
+            string host = u;
+            if (host.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) host = host.Substring(8);
+            else if (host.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) host = host.Substring(7);
+            host = host.TrimStart('/');
+            return "https://" + bucket + "." + host + "/" + key;
+        }
+
+        public async Task<string> EnsureSyncFolderAsync(CancellationToken ct = default(CancellationToken))
+        {
+            var rootEntries = await ListDirAsync("0", ct).ConfigureAwait(false);
+            foreach (var e in rootEntries)
+            {
+                if (e.IsDir && string.Equals(e.Name, SYNC_FOLDER_NAME, StringComparison.OrdinalIgnoreCase))
+                    return e.Fid;
+            }
+
+            var body = new Dictionary<string, object>
+            {
+                { "pdir_fid", "0" },
+                { "file_name", SYNC_FOLDER_NAME },
+                { "dir_path", "" },
+                { "dir_init_lock", false }
+            };
+            var mkJson = await RequestJsonAsync(EffectivePcApi() + "/file", HttpMethod.Post, null, body, ct).ConfigureAwait(false);
+            var mkData = JsonHelper.Dict(mkJson, "data");
+            string createdFid = JsonHelper.Str(mkData, "fid");
+            if (!string.IsNullOrEmpty(createdFid)) return createdFid;
+
+            await Task.Delay(600, ct).ConfigureAwait(false);
+            rootEntries = await ListDirAsync("0", ct).ConfigureAwait(false);
+            foreach (var e in rootEntries)
+            {
+                if (e.IsDir && string.Equals(e.Name, SYNC_FOLDER_NAME, StringComparison.OrdinalIgnoreCase))
+                    return e.Fid;
+            }
+            throw new Exception("无法创建夸克云端同步目录");
+        }
+
+        public async Task<string> UploadSmallFileAsync(
+            string pdirFid,
+            string fileName,
+            byte[] data,
+            string contentType = "application/json",
+            CancellationToken ct = default(CancellationToken))
+        {
+            byte[] payload = data ?? new byte[0];
+            string mime = string.IsNullOrEmpty(contentType) ? "application/octet-stream" : contentType;
+            string md5Hex = ComputeHexMd5(payload);
+            string sha1Hex = ComputeHexSha1(payload);
+            long nowMs = JsonHelper.NowMs();
+
+            var preBody = new Dictionary<string, object>
+            {
+                { "ccp_hash_update", true },
+                { "dir_name", "" },
+                { "file_name", fileName },
+                { "format_type", mime },
+                { "l_created_at", nowMs },
+                { "l_updated_at", nowMs },
+                { "pdir_fid", string.IsNullOrEmpty(pdirFid) ? "0" : pdirFid },
+                { "size", payload.Length }
+            };
+            var preJson = await RequestJsonAsync(EffectivePcApi() + "/file/upload/pre", HttpMethod.Post, null, preBody, ct).ConfigureAwait(false);
+            var preData = JsonHelper.Dict(preJson, "data");
+            if (preData == null) throw new Exception("预上传响应为空");
+
+            string taskId = JsonHelper.Str(preData, "task_id");
+            string fid = JsonHelper.Str(preData, "fid");
+            if (JsonHelper.Bool(preData, "finish", false)) return fid;
+
+            var hashBody = new Dictionary<string, object>
+            {
+                { "md5", md5Hex },
+                { "sha1", sha1Hex },
+                { "task_id", taskId }
+            };
+            var hashJson = await RequestJsonAsync(EffectivePcApi() + "/file/update/hash", HttpMethod.Post, null, hashBody, ct).ConfigureAwait(false);
+            var hashData = JsonHelper.Dict(hashJson, "data");
+            if (JsonHelper.Bool(hashData, "finish", false))
+            {
+                string hf = JsonHelper.Str(hashData, "fid");
+                return string.IsNullOrEmpty(hf) ? fid : hf;
+            }
+
+            string uploadId = JsonHelper.Str(preData, "upload_id");
+            string objKey = JsonHelper.Str(preData, "obj_key");
+            string cleanObjKey = (objKey ?? "").TrimStart('/');
+            string uploadUrl = JsonHelper.Str(preData, "upload_url");
+            string bucket = JsonHelper.Str(preData, "bucket");
+            string authInfo = JsonHelper.Str(preData, "auth_info");
+            var cbDict = JsonHelper.Dict(preData, "callback");
+            string ossUrl = BuildOssTargetUrl(uploadUrl, bucket, cleanObjKey);
+            const string ossUa = "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit";
+
+            string putTime = DateTime.UtcNow.ToString("ddd, dd MMM yyyy HH:mm:ss 'GMT'", CultureInfo.InvariantCulture);
+            string putMeta = "PUT\n\n" + mime + "\n" + putTime + "\nx-oss-date:" + putTime +
+                "\nx-oss-user-agent:" + ossUa + "\n/" + bucket + "/" + cleanObjKey + "?partNumber=1&uploadId=" + uploadId;
+            var putAuthJson = await RequestJsonAsync(EffectivePcApi() + "/file/upload/auth", HttpMethod.Post, null,
+                new Dictionary<string, object> { { "auth_info", authInfo }, { "auth_meta", putMeta }, { "task_id", taskId } }, ct).ConfigureAwait(false);
+            string putAuthKey = JsonHelper.Str(JsonHelper.Dict(putAuthJson, "data"), "auth_key");
+
+            string etag = "";
+            using (var putReq = new HttpRequestMessage(HttpMethod.Put, ossUrl + "?partNumber=1&uploadId=" + Uri.EscapeDataString(uploadId)))
+            {
+                putReq.Headers.TryAddWithoutValidation("Authorization", putAuthKey);
+                putReq.Headers.TryAddWithoutValidation("Referer", "https://pan.quark.cn/");
+                putReq.Headers.TryAddWithoutValidation("x-oss-date", putTime);
+                putReq.Headers.TryAddWithoutValidation("x-oss-user-agent", ossUa);
+                putReq.Content = new ByteArrayContent(payload);
+                putReq.Content.Headers.TryAddWithoutValidation("Content-Type", mime);
+                using (var putRes = await _http.SendAsync(putReq, ct).ConfigureAwait(false))
+                {
+                    if (!putRes.IsSuccessStatusCode)
+                        throw new Exception("云端分片上传失败（HTTP " + (int)putRes.StatusCode + "）");
+                    if (putRes.Headers.ETag != null && !string.IsNullOrEmpty(putRes.Headers.ETag.Tag))
+                        etag = putRes.Headers.ETag.Tag;
+                    else
+                    {
+                        IEnumerable<string> vals;
+                        if (putRes.Headers.TryGetValues("ETag", out vals))
+                        {
+                            foreach (var v in vals) { etag = v; break; }
+                        }
+                    }
+                }
+            }
+
+            string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CompleteMultipartUpload>\n<Part>\n<PartNumber>1</PartNumber>\n<ETag>" +
+                etag + "</ETag>\n</Part>\n</CompleteMultipartUpload>";
+            byte[] xmlBytes = Encoding.UTF8.GetBytes(xml);
+            string contentMd5 = ComputeBase64Md5(xmlBytes);
+            string cbB64 = "";
+            if (cbDict != null && !string.IsNullOrEmpty(JsonHelper.Str(cbDict, "callbackUrl")))
+            {
+                string cbJson = _json.Serialize(cbDict).Replace("\\/", "/");
+                cbB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(cbJson));
+            }
+
+            string postTime = DateTime.UtcNow.ToString("ddd, dd MMM yyyy HH:mm:ss 'GMT'", CultureInfo.InvariantCulture);
+            var metaSb = new StringBuilder();
+            metaSb.Append("POST\n").Append(contentMd5).Append("\napplication/xml\n").Append(postTime).Append('\n');
+            if (!string.IsNullOrEmpty(cbB64))
+                metaSb.Append("x-oss-callback:").Append(cbB64).Append('\n');
+            metaSb.Append("x-oss-date:").Append(postTime)
+                .Append("\nx-oss-user-agent:").Append(ossUa)
+                .Append("\n/").Append(bucket).Append('/').Append(cleanObjKey).Append("?uploadId=").Append(uploadId);
+            string postMeta = metaSb.ToString();
+            var postAuthJson = await RequestJsonAsync(EffectivePcApi() + "/file/upload/auth", HttpMethod.Post, null,
+                new Dictionary<string, object> { { "auth_info", authInfo }, { "auth_meta", postMeta }, { "task_id", taskId } }, ct).ConfigureAwait(false);
+            string postAuthKey = JsonHelper.Str(JsonHelper.Dict(postAuthJson, "data"), "auth_key");
+
+            using (var postReq = new HttpRequestMessage(HttpMethod.Post, ossUrl + "?uploadId=" + Uri.EscapeDataString(uploadId)))
+            {
+                postReq.Headers.TryAddWithoutValidation("Authorization", postAuthKey);
+                postReq.Headers.TryAddWithoutValidation("Referer", "https://pan.quark.cn/");
+                if (!string.IsNullOrEmpty(cbB64))
+                    postReq.Headers.TryAddWithoutValidation("x-oss-callback", cbB64);
+                postReq.Headers.TryAddWithoutValidation("x-oss-date", postTime);
+                postReq.Headers.TryAddWithoutValidation("x-oss-user-agent", ossUa);
+                postReq.Content = new ByteArrayContent(xmlBytes);
+                postReq.Content.Headers.TryAddWithoutValidation("Content-Type", "application/xml");
+                postReq.Content.Headers.TryAddWithoutValidation("Content-MD5", contentMd5);
+                using (var postRes = await _http.SendAsync(postReq, ct).ConfigureAwait(false))
+                {
+                    if (!postRes.IsSuccessStatusCode)
+                        throw new Exception("云端合并分片失败（HTTP " + (int)postRes.StatusCode + "）");
+                }
+            }
+
+            await RequestJsonAsync(EffectivePcApi() + "/file/upload/finish", HttpMethod.Post, null,
+                new Dictionary<string, object> { { "obj_key", objKey }, { "task_id", taskId } }, ct).ConfigureAwait(false);
+            return fid;
+        }
+
+        public async Task DeleteFilesAsync(List<string> fids, CancellationToken ct = default(CancellationToken))
+        {
+            if (fids == null || fids.Count == 0) return;
+            var body = new Dictionary<string, object>
+            {
+                { "action_type", 1 },
+                { "exclude_fids", new string[0] },
+                { "filelist", fids.ToArray() }
+            };
+            await RequestJsonAsync(EffectivePcApi() + "/file/delete", HttpMethod.Post, null, body, ct).ConfigureAwait(false);
+        }
+
+        private static bool IsSyncSnapshotFileName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            return name.StartsWith("library_sync_v1", StringComparison.OrdinalIgnoreCase) &&
+                   name.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public async Task<string> UploadSyncSnapshotAsync(string jsonText, CancellationToken ct = default(CancellationToken))
+        {
+            string folderFid = await EnsureSyncFolderAsync(ct).ConfigureAwait(false);
+            var existing = await ListDirAsync(folderFid, ct).ConfigureAwait(false);
+            var oldFids = new List<string>();
+            foreach (var e in existing)
+            {
+                if (!e.IsDir && IsSyncSnapshotFileName(e.Name) && !string.IsNullOrEmpty(e.Fid))
+                    oldFids.Add(e.Fid);
+            }
+
+            byte[] data = Encoding.UTF8.GetBytes(jsonText ?? "{}");
+            string fileName = "library_sync_v1_" + JsonHelper.NowMs() + ".json";
+            string newFid = await UploadSmallFileAsync(folderFid, fileName, data, "application/json", ct).ConfigureAwait(false);
+
+            var toDelete = new List<string>();
+            foreach (var of in oldFids)
+            {
+                if (!string.Equals(of, newFid, StringComparison.Ordinal))
+                    toDelete.Add(of);
+            }
+            if (toDelete.Count > 0)
+            {
+                try { await DeleteFilesAsync(toDelete, ct).ConfigureAwait(false); } catch { }
+            }
+            return newFid;
+        }
+
+        public async Task<string> DownloadSyncSnapshotAsync(CancellationToken ct = default(CancellationToken))
+        {
+            var rootEntries = await ListDirAsync("0", ct).ConfigureAwait(false);
+            string folderFid = "";
+            foreach (var e in rootEntries)
+            {
+                if (e.IsDir && string.Equals(e.Name, SYNC_FOLDER_NAME, StringComparison.OrdinalIgnoreCase))
+                {
+                    folderFid = e.Fid;
+                    break;
+                }
+            }
+            if (string.IsNullOrEmpty(folderFid)) return null;
+
+            var files = await ListDirAsync(folderFid, ct).ConfigureAwait(false);
+            QuarkFileEntry newest = null;
+            foreach (var f in files)
+            {
+                if (!f.IsDir && IsSyncSnapshotFileName(f.Name) && !string.IsNullOrEmpty(f.Fid))
+                {
+                    if (newest == null || f.UpdatedAt > newest.UpdatedAt ||
+                        (f.UpdatedAt == newest.UpdatedAt && string.Compare(f.Name, newest.Name, StringComparison.OrdinalIgnoreCase) > 0))
+                    {
+                        newest = f;
+                    }
+                }
+            }
+            if (newest == null || string.IsNullOrEmpty(newest.Fid)) return null;
+
+            string dlUrl = await GetDownloadUrlAsync(newest.Fid, true, ct).ConfigureAwait(false);
+            using (var req = new HttpRequestMessage(HttpMethod.Get, dlUrl))
+            {
+                req.Headers.TryAddWithoutValidation("User-Agent", PC_CLIENT_UA);
+                req.Headers.TryAddWithoutValidation("Referer", "https://pan.quark.cn/");
+                if (!string.IsNullOrEmpty(Cookie)) req.Headers.TryAddWithoutValidation("Cookie", Cookie);
+                using (var res = await _http.SendAsync(req, ct).ConfigureAwait(false))
+                {
+                    if (!res.IsSuccessStatusCode)
+                        throw new Exception("下载云端同步文件失败（HTTP " + (int)res.StatusCode + "）");
+                    byte[] bytes = await res.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                    return Encoding.UTF8.GetString(bytes);
                 }
             }
         }

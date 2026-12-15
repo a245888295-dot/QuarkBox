@@ -30,17 +30,36 @@ namespace QuarkBoxNative
         private readonly Action _onCloseRequested;
         private readonly Action _onToggleFullscreen;
         private readonly Func<bool> _isFullscreen;
+        private readonly Action<MediaItem, MediaFile> _onPlayExternal;
 
         private MediaItem _item;
         private MediaFile _file;
         private PlayStreamInfo _streamInfo;
         private VideoVariant _currentVariant;
         private List<SubtitleTrack> _cloudSubs = new List<SubtitleTrack>();
+        private List<OnlineSubtitleCandidate> _onlineSubs = new List<OnlineSubtitleCandidate>();
         private string _activeExternalSubPath = "";
         private string _activeCloudSubFid = "";
+        private string _activeOnlineSubUrl = "";
+        private bool _externalSubIsAutoOnline = false;
+        private bool _userManualSubOverride = false;
+        private bool _detectedHardsub = false;
+        private bool _hardsubGuardRunning = false;
+        private bool _onlineSubSearched = false;
+        private bool _onlineSubSearching = false;
         private bool _subEnabled = true;
         private double _subScale = 1.0;
         private double _subDelay = 0.0;
+        private double _subPos;
+        private string _subAlignX;
+        private bool _selectedSubIsExternal;
+        private readonly Border _subDragZone;
+        private readonly DispatcherTimer _subClickTimer;
+        private Point _subDragStart;
+        private double _subDragStartPos;
+        private string _subDragStartAlign;
+        private bool _subDragging;
+        private bool _subDoubleClick;
         private double _speed = 1.0;
         private double _volume = 100.0;
         private bool _muted = false;
@@ -54,6 +73,9 @@ namespace QuarkBoxNative
         private int _statsPollCounter = 0;
         private bool _reattachSubPending = false;
         private int _loadGeneration = 0;
+        private int _subtitleRevision = 0;
+        private string _activeProxyUrl = "";
+        private string _pendingProxyUrl = "";
 
         // UI elements
         private readonly Grid _root;
@@ -146,7 +168,8 @@ namespace QuarkBoxNative
             Action onCloseRequested,
             Action onToggleFullscreen,
             Func<bool> isFullscreen,
-            Netdisk115Client net115 = null)
+            Netdisk115Client net115 = null,
+            Action<MediaItem, MediaFile> onPlayExternal = null)
         {
             Owner = owner;
             _store = store;
@@ -156,6 +179,7 @@ namespace QuarkBoxNative
             _onCloseRequested = onCloseRequested;
             _onToggleFullscreen = onToggleFullscreen;
             _isFullscreen = isFullscreen;
+            _onPlayExternal = onPlayExternal;
 
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
@@ -168,10 +192,19 @@ namespace QuarkBoxNative
             SnapsToDevicePixels = true;
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
+            InputMethod.SetIsInputMethodEnabled(this, false);
+            InputMethod.SetPreferredImeState(this, InputMethodState.Off);
+            Activated += delegate
+            {
+                Keyboard.ClearFocus();
+                InputMethod.SetIsInputMethodEnabled(this, false);
+            };
 
             _volume = _store.GetPrefDouble("volume", 100.0);
             _speed = _store.GetPrefDouble("speed", 1.0);
             _subScale = _store.GetPrefDouble("subScale", 1.0);
+            _subPos = MpvVideoHost.ClampSubPos(_store.GetPrefDouble("subPos", 100.0));
+            _subAlignX = MpvVideoHost.NormalizeSubAlignX(_store.GetPrefStr("subAlignX", "center"));
             _vidBrightness = _store.GetPrefDouble("videoBrightness", 0.0);
             _vidContrast = _store.GetPrefDouble("videoContrast", 0.0);
             _vidSaturation = _store.GetPrefDouble("videoSaturation", 0.0);
@@ -186,6 +219,32 @@ namespace QuarkBoxNative
                 ClipToBounds = true
             };
             Content = _root;
+
+            // Keep the video gesture surface behind the controls and modal layers.
+            _subDragZone = new Border
+            {
+                Height = 54,
+                IsEnabled = false,
+                VerticalAlignment = VerticalAlignment.Top,
+                Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(9),
+                Cursor = Cursors.SizeAll,
+                Visibility = Visibility.Collapsed,
+                Child = new TextBlock
+                {
+                    Text = "按住上下拖动外挂字幕 · 双击复位",
+                    FontSize = 11,
+                    Foreground = CinemaTheme.Accent2Brush,
+                    Background = new SolidColorBrush(Color.FromArgb(175, 12, 12, 16)),
+                    Padding = new Thickness(6, 2, 6, 2),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Top,
+                    IsHitTestVisible = false,
+                    Visibility = Visibility.Hidden
+                }
+            };
+            _root.Children.Add(_subDragZone);
 
             /* ---------------- TOP BAR ---------------- */
             _topBarTx = new TranslateTransform(0, 0);
@@ -877,7 +936,35 @@ namespace QuarkBoxNative
             _root.Children.Add(_episodeDrawer);
 
             /* ---------------- INTERACTIONS ---------------- */
-            _root.MouseMove += delegate { WakeUi(); };
+            _subClickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(GetDoubleClickTime()) };
+            _subClickTimer.Tick += delegate
+            {
+                _subClickTimer.Stop();
+                if (_subDragZone.IsVisible) TogglePlayPauseWithFeedback();
+            };
+            _subDragZone.MouseEnter += delegate { UpdateSubDragHint(); };
+            _subDragZone.MouseLeave += delegate { UpdateSubDragHint(); };
+            _subDragZone.MouseLeftButtonDown += OnSubMouseDown;
+            _subDragZone.MouseMove += OnSubMouseMove;
+            _subDragZone.MouseLeftButtonUp += OnSubMouseUp;
+            _subDragZone.LostMouseCapture += delegate
+            {
+                if (_subDragging) SaveSubPosition();
+                _subDragging = false;
+                UpdateSubDragHint();
+            };
+            _root.SizeChanged += delegate { LayoutSubDragZone(); };
+            _topBar.SizeChanged += delegate { LayoutSubDragZone(); };
+            _bottomBar.SizeChanged += delegate { LayoutSubDragZone(); };
+            _popupBackdrop.IsVisibleChanged += delegate { UpdateSubDragZone(); };
+            _popupContainer.IsVisibleChanged += delegate { UpdateSubDragZone(); };
+            _episodeDrawer.IsVisibleChanged += delegate { UpdateSubDragZone(); };
+            _errorOverlay.IsVisibleChanged += delegate { UpdateSubDragZone(); };
+            _root.IsVisibleChanged += delegate { UpdateSubDragZone(); };
+            _root.MouseMove += delegate
+            {
+                WakeUi();
+            };
             _root.MouseLeftButtonDown += OnRootMouseDown;
             _root.MouseWheel += OnRootMouseWheel;
             PreviewKeyDown += OnOverlayKeyDown;
@@ -891,7 +978,7 @@ namespace QuarkBoxNative
             _hideTimer.Tick += delegate
             {
                 _hideTimer.Stop();
-                if (!string.IsNullOrEmpty(_openPopup) || _episodeDrawerOpen || _isDraggingSeek) return;
+                if (!string.IsNullOrEmpty(_openPopup) || _episodeDrawerOpen || _isDraggingSeek || _subDragZone.IsMouseCaptured) return;
                 if (_mpv.IsReady && !_mpv.GetPaused()) SetUiVisible(false);
             };
 
@@ -1102,14 +1189,29 @@ namespace QuarkBoxNative
 
         public void OpenMedia(MediaItem item, MediaFile file)
         {
+            Keyboard.ClearFocus();
+            InputMethod.SetIsInputMethodEnabled(this, false);
             _item = item;
             _file = file ?? (item.Files.Count > 0 ? item.Files[0] : null);
             if (_file == null) return;
 
             _cloudSubs = item.Subtitles != null ? new List<SubtitleTrack>(item.Subtitles) : new List<SubtitleTrack>();
+            _onlineSubs = new List<OnlineSubtitleCandidate>();
             _activeExternalSubPath = "";
             _activeCloudSubFid = "";
+            _activeOnlineSubUrl = "";
+            _externalSubIsAutoOnline = false;
+            _userManualSubOverride = false;
+            _detectedHardsub = string.Equals(_store.GetPrefStr("hardsub:" + _file.Fid, ""), "1", StringComparison.Ordinal);
+            _hardsubGuardRunning = false;
+            _onlineSubSearched = false;
+            _onlineSubSearching = false;
+            _subDelay = 0.0;
             _subEnabled = true;
+            _reattachSubPending = false;
+            _selectedSubIsExternal = false;
+            _subtitleRevision++;
+            ApplySubPosition();
             _eofHandled = false;
             _lastDuration = 0;
             _lastTimePos = 0;
@@ -1167,13 +1269,54 @@ namespace QuarkBoxNative
             }
             long knownSize = variant.Size > 0 ? variant.Size : (_file != null ? _file.Size : 0);
             string ext = (_file != null && !string.IsNullOrEmpty(_file.Ext)) ? _file.Ext : "mkv";
+            bool use115 = Is115Current();
+            string refreshFid = _file != null ? _file.Fid : "";
+            Func<CancellationToken, Task<string>> refreshCb = null;
+            Func<CancellationToken, Task<Tuple<string, string>>> refreshAuthCb = null;
+            if (!string.IsNullOrEmpty(refreshFid))
+            {
+                if (use115 && _net115 != null)
+                {
+                    refreshCb = async delegate(CancellationToken ct)
+                    {
+                        var r = await _net115.GetDownloadUrlWithCookieAsync(refreshFid, true, ct).ConfigureAwait(false);
+                        return r != null ? r.Item1 : null;
+                    };
+                    refreshAuthCb = async delegate(CancellationToken ct)
+                    {
+                        return await _net115.GetDownloadUrlWithCookieAsync(refreshFid, true, ct).ConfigureAwait(false);
+                    };
+                }
+                else if (_quark != null)
+                {
+                    refreshCb = async delegate(CancellationToken ct)
+                    {
+                        return await _quark.GetDownloadUrlAsync(refreshFid, true, ct).ConfigureAwait(false);
+                    };
+                }
+            }
             try
             {
-                return LocalStreamProxy.Instance.RegisterStream(variant.Url, ck, ua, rf, orig, knownSize, ext);
+                string proxyUrl = LocalStreamProxy.Instance.RegisterStream(variant.Url, ck, ua, rf, orig, knownSize, ext, refreshCb, refreshAuthCb);
+                _pendingProxyUrl = proxyUrl;
+                return proxyUrl;
             }
             catch
             {
+                _pendingProxyUrl = "";
                 return variant.Url;
+            }
+        }
+
+        private void CommitActiveProxyUrl()
+        {
+            string next = _pendingProxyUrl ?? "";
+            _pendingProxyUrl = "";
+            string prev = _activeProxyUrl ?? "";
+            _activeProxyUrl = next;
+            if (!string.IsNullOrEmpty(prev) && !string.Equals(prev, next, StringComparison.Ordinal))
+            {
+                try { LocalStreamProxy.Instance.UnregisterStream(prev); } catch { }
             }
         }
 
@@ -1214,20 +1357,356 @@ namespace QuarkBoxNative
                 await Task.Delay(250);
             }
             if (gen != _loadGeneration || !_subEnabled || !string.IsNullOrEmpty(_activeExternalSubPath)) return;
+            if (_detectedHardsub || _userManualSubOverride) return;
+            int rev = _subtitleRevision;
 
             var embSubs = _mpv.GetTracks().FindAll(delegate(MpvTrackInfo t) { return t.Type == "sub" && !t.External; });
-            if (embSubs.Count == 0) return;
-
-            var sel = embSubs.Find(delegate(MpvTrackInfo t) { return t.Selected; });
-            var zhBest = embSubs.Find(IsChineseSubTrack);
-            var pick = zhBest ?? sel ?? embSubs[0];
-            if (pick != null)
+            // Wait up to 1.25s extra for demuxer soft tracks to populate before assuming none exist
+            for (int w = 0; w < 5 && embSubs.Count == 0; w++)
             {
-                _mpv.SetSubTrack(pick.Id);
+                await Task.Delay(250);
+                if (gen != _loadGeneration || rev != _subtitleRevision || _detectedHardsub || _userManualSubOverride || !_subEnabled || !string.IsNullOrEmpty(_activeExternalSubPath)) return;
+                embSubs = _mpv.GetTracks().FindAll(delegate(MpvTrackInfo t) { return t.Type == "sub" && !t.External; });
+            }
+            if (gen != _loadGeneration || rev != _subtitleRevision || _detectedHardsub || _userManualSubOverride) return;
+
+            if (embSubs.Count > 0)
+            {
+                var sel = embSubs.Find(delegate(MpvTrackInfo t) { return t.Selected; });
+                var zhBest = embSubs.Find(IsChineseSubTrack);
+                var pick = zhBest ?? sel ?? embSubs[0];
+                if (pick != null)
+                {
+                    _mpv.RemoveExternalSubtitles();
+                    _mpv.SetSubTrack(pick.Id);
+                    _mpv.SetSubVisible(true);
+                    _mpv.SetSubScale(_subScale);
+                    _mpv.SetSubDelay(_subDelay);
+                    UpdateSubBtnState();
+                }
+                return;
+            }
+
+            // Priority 2: Explicit cloud folder subtitle matching this file
+            if (_cloudSubs.Count > 0)
+            {
+                bool isTv = _item != null && _item.Kind == "tv";
+                var defSub = MediaParser.PickBestSubtitleForFile(_cloudSubs, _file, isTv);
+                if (defSub != null)
+                {
+                    await AttachCloudSubtitleAsync(defSub, gen, true, false);
+                    return;
+                }
+            }
+
+            // Priority 3 & 4: Hardcoded check -> timeline-verified online fallback
+            await EnsureOnlineSubtitleFallbackAsync(gen, true);
+        }
+
+        private async Task AttachOnlineSubtitleAsync(OnlineSubtitleCandidate sub, int gen, bool silent = false, bool isManual = true)
+        {
+            if (sub == null) return;
+            int rev = _subtitleRevision;
+            try
+            {
+                for (int i = 0; i < 40; i++)
+                {
+                    if (gen != _loadGeneration || rev != _subtitleRevision) return;
+                    if (_mpv.GetDuration() > 0 && _mpv.GetInt64("video-params/w", 0) > 0) break;
+                    await Task.Delay(250);
+                }
+                if (gen != _loadGeneration || rev != _subtitleRevision) return;
+
+                double vidDur = _mpv.GetDuration();
+                string localPath = await OnlineSubtitleService.DownloadToLocalAsync(_store, sub, vidDur, CancellationToken.None);
+                if (gen != _loadGeneration || rev != _subtitleRevision || (!isManual && _userManualSubOverride) || string.IsNullOrEmpty(localPath))
+                {
+                    if (!silent && gen == _loadGeneration) ShowToast("在线字幕文件无效或时间轴不匹配");
+                    return;
+                }
+                if (isManual)
+                {
+                    _userManualSubOverride = true;
+                    _subtitleRevision++;
+                    if (_file != null) _store.SavePref("hardsub:" + _file.Fid, "");
+                }
+                _externalSubIsAutoOnline = !isManual;
+                _activeExternalSubPath = localPath;
+                _activeOnlineSubUrl = sub.Url;
+                _activeCloudSubFid = "";
+                _subEnabled = true;
+
+                _mpv.RemoveExternalSubtitles();
+                _mpv.AddSubtitle(localPath, true);
                 _mpv.SetSubVisible(true);
                 _mpv.SetSubScale(_subScale);
                 _mpv.SetSubDelay(_subDelay);
                 UpdateSubBtnState();
+                string shortTitle = System.IO.Path.GetFileNameWithoutExtension(sub.Name);
+                if (shortTitle.Length > 24) shortTitle = shortTitle.Substring(0, 24) + "…";
+                ShowToast(silent ? ("已自动匹配在线字幕：" + shortTitle) : ("已切换在线字幕：" + shortTitle));
+            }
+            catch (Exception ex)
+            {
+                if (!silent) ShowToast("在线字幕加载失败：" + ex.Message);
+            }
+        }
+
+        private async Task<HardsubPairResult> CaptureAndAnalyzePairAsync(int gen, string tag)
+        {
+            if (gen != _loadGeneration || !_mpv.IsReady) return null;
+            string tmpDir = System.IO.Path.Combine(_store.LogDir, "hs_probe");
+            string p1 = System.IO.Path.Combine(tmpDir, tag + "_a.png");
+            string p2 = System.IO.Path.Combine(tmpDir, tag + "_b.png");
+            try
+            {
+                bool ok1 = _mpv.CaptureRawVideoFrame(p1);
+                if (!ok1) return null;
+                RawVideoFrame f1 = HardsubDetector.DecodeImageFile(p1);
+                if (f1 == null) return null;
+                await Task.Delay(360);
+                if (gen != _loadGeneration || !_mpv.IsReady) return null;
+                bool ok2 = _mpv.CaptureRawVideoFrame(p2);
+                if (!ok2) return null;
+                RawVideoFrame f2 = HardsubDetector.DecodeImageFile(p2);
+                if (f2 == null) return null;
+                return HardsubDetector.CompareFramePair(f1, f2);
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                try { if (File.Exists(p1)) File.Delete(p1); } catch { }
+                try { if (File.Exists(p2)) File.Delete(p2); } catch { }
+            }
+        }
+
+        private void ConfirmDetectedHardsub(int gen, string fid)
+        {
+            if (gen != _loadGeneration || _userManualSubOverride) return;
+            _detectedHardsub = true;
+            if (!string.IsNullOrEmpty(fid)) _store.SavePref("hardsub:" + fid, "1");
+            if (_externalSubIsAutoOnline)
+            {
+                _activeExternalSubPath = "";
+                _activeOnlineSubUrl = "";
+                _activeCloudSubFid = "";
+                _externalSubIsAutoOnline = false;
+                _subEnabled = false;
+                _mpv.SetSubTrack(0);
+                _mpv.SetSubVisible(false);
+                _mpv.RemoveExternalSubtitles();
+                UpdateSubBtnState();
+                ShowToast("检测到视频内嵌硬字幕，已自动关闭重叠的在线字幕");
+            }
+        }
+
+        private void DetachAutoOnlineOnCaptureFailure(int gen)
+        {
+            if (gen != _loadGeneration || _userManualSubOverride) return;
+            if (_externalSubIsAutoOnline)
+            {
+                _activeExternalSubPath = "";
+                _activeOnlineSubUrl = "";
+                _activeCloudSubFid = "";
+                _externalSubIsAutoOnline = false;
+                _subEnabled = false;
+                _mpv.SetSubTrack(0);
+                _mpv.SetSubVisible(false);
+                _mpv.RemoveExternalSubtitles();
+                UpdateSubBtnState();
+                ShowToast("当前画面无法检测硬字幕，已取消自动在线字幕以避免重叠，可在字幕菜单手动选择");
+            }
+        }
+
+        private async void RunHardsubGuardAsync(int gen, string fid, string attachedSubPath)
+        {
+            if (_hardsubGuardRunning || string.IsNullOrEmpty(fid)) return;
+            _hardsubGuardRunning = true;
+            try
+            {
+                var subProbeTimes = OnlineSubtitleService.ExtractDialogueProbeTimes(attachedSubPath);
+                int samples = 0;
+                int captureFailures = 0;
+                HardsubPairResult firstFullFrameHit = null;
+                double firstFullFrameHitSec = -1;
+
+                while (gen == _loadGeneration && samples < 6 && !_userManualSubOverride && _externalSubIsAutoOnline)
+                {
+                    await Task.Delay(3500);
+                    if (gen != _loadGeneration || _userManualSubOverride || !_externalSubIsAutoOnline) return;
+                    if (!_mpv.IsReady || _mpv.GetPaused() || _mpv.GetDuration() <= 0) continue;
+
+                    double pos = _mpv.GetTimePos();
+                    if (pos < 8.0) continue;
+                    // Align closer to dialogue timestamps when one falls shortly ahead
+                    for (int pi = 0; pi < subProbeTimes.Count; pi++)
+                    {
+                        double delta = subProbeTimes[pi] - pos;
+                        if (delta > 0.3 && delta <= 2.2)
+                        {
+                            await Task.Delay((int)(delta * 1000));
+                            break;
+                        }
+                    }
+                    if (gen != _loadGeneration || _userManualSubOverride || !_externalSubIsAutoOnline || _mpv.GetPaused()) continue;
+
+                    samples++;
+                    var pair = await CaptureAndAnalyzePairAsync(gen, "g_" + gen + "_" + samples);
+                    if (pair == null)
+                    {
+                        if (gen != _loadGeneration || _userManualSubOverride || !_externalSubIsAutoOnline) return;
+                        captureFailures++;
+                        if (captureFailures >= 2)
+                        {
+                            DetachAutoOnlineOnCaptureFailure(gen);
+                            return;
+                        }
+                        continue;
+                    }
+                    captureFailures = 0;
+
+                    if (pair.ConfirmedLetterbox)
+                    {
+                        ConfirmDetectedHardsub(gen, fid);
+                        return;
+                    }
+                    if (pair.HasFullFrameCandidate)
+                    {
+                        double nowPos = _mpv.GetTimePos();
+                        if (firstFullFrameHit == null)
+                        {
+                            firstFullFrameHit = pair;
+                            firstFullFrameHitSec = nowPos;
+                        }
+                        else if (Math.Abs(nowPos - firstFullFrameHitSec) >= 2.5 &&
+                                 HardsubDetector.HasSubtitleChangedBetween(firstFullFrameHit, pair))
+                        {
+                            ConfirmDetectedHardsub(gen, fid);
+                            return;
+                        }
+                    }
+                }
+
+                if (gen == _loadGeneration && samples >= 6 && !_detectedHardsub && !_userManualSubOverride)
+                {
+                    string curCache = _store.GetPrefStr("hardsub:" + fid, "");
+                    if (string.IsNullOrEmpty(curCache)) _store.SavePref("hardsub:" + fid, "0");
+                }
+            }
+            catch { }
+            finally
+            {
+                _hardsubGuardRunning = false;
+            }
+        }
+
+        private async Task EnsureOnlineSubtitleFallbackAsync(int gen, bool forceAutoAttach, bool forceRefresh = false)
+        {
+            if (_item == null || _file == null) return;
+
+            for (int i = 0; i < 24; i++)
+            {
+                if (gen != _loadGeneration) return;
+                if (_mpv.GetDuration() > 0 && _mpv.GetInt64("video-params/w", 0) > 0) break;
+                await Task.Delay(250);
+            }
+            if (gen != _loadGeneration) return;
+
+            double videoDur = _mpv.GetDuration();
+            int rev = _subtitleRevision;
+            string cachedHs = _store.GetPrefStr("hardsub:" + _file.Fid, "");
+            if (forceAutoAttach && !_userManualSubOverride)
+            {
+                if (cachedHs == "1")
+                {
+                    _detectedHardsub = true;
+                    _subEnabled = false;
+                    UpdateSubBtnState();
+                    return;
+                }
+                if (HardsubDetector.HasExplicitHardsubFilename(_file.Name) && cachedHs != "0")
+                {
+                    _detectedHardsub = true;
+                    _store.SavePref("hardsub:" + _file.Fid, "1");
+                    _subEnabled = false;
+                    UpdateSubBtnState();
+                    ShowToast("检测到内嵌硬字幕片源，已跳过在线字幕");
+                    return;
+                }
+            }
+
+            if ((!_onlineSubSearched || forceRefresh) && !_onlineSubSearching)
+            {
+                _onlineSubSearching = true;
+                try
+                {
+                    var found = await OnlineSubtitleService.SearchAsync(_item, _file, _net115, CancellationToken.None, videoDur);
+                    if (gen == _loadGeneration && rev == _subtitleRevision)
+                    {
+                        _onlineSubs = found ?? new List<OnlineSubtitleCandidate>();
+                        _onlineSubSearched = true;
+                    }
+                }
+                catch { }
+                finally
+                {
+                    _onlineSubSearching = false;
+                }
+            }
+
+            if (forceAutoAttach && gen == _loadGeneration && rev == _subtitleRevision && _subEnabled && !_userManualSubOverride && !_detectedHardsub &&
+                string.IsNullOrEmpty(_activeExternalSubPath) && _onlineSubs.Count > 0)
+            {
+                // Quick 2-frame pre-check before attaching if past opening credits
+                if (cachedHs != "0" && _mpv.GetTimePos() > 6.0 && !_mpv.GetPaused())
+                {
+                    var prePair = await CaptureAndAnalyzePairAsync(gen, "pre_" + gen);
+                    if (gen != _loadGeneration || rev != _subtitleRevision || _userManualSubOverride || _detectedHardsub) return;
+                    if (prePair == null)
+                    {
+                        _subEnabled = false;
+                        UpdateSubBtnState();
+                        ShowToast("当前画面无法检测硬字幕，已暂不自动挂载在线字幕，可在字幕菜单手动选择");
+                        return;
+                    }
+                    if (prePair.ConfirmedLetterbox)
+                    {
+                        _detectedHardsub = true;
+                        _store.SavePref("hardsub:" + _file.Fid, "1");
+                        _subEnabled = false;
+                        UpdateSubBtnState();
+                        ShowToast("检测到视频内嵌硬字幕，已跳过在线字幕");
+                        return;
+                    }
+                }
+
+                for (int idx = 0; idx < Math.Min(3, _onlineSubs.Count); idx++)
+                {
+                    if (gen != _loadGeneration || rev != _subtitleRevision || !_subEnabled || _userManualSubOverride || !string.IsNullOrEmpty(_activeExternalSubPath)) break;
+                    string dl = await OnlineSubtitleService.DownloadToLocalAsync(_store, _onlineSubs[idx], videoDur, CancellationToken.None);
+                    if (!string.IsNullOrEmpty(dl) && gen == _loadGeneration && rev == _subtitleRevision && !_userManualSubOverride && !_detectedHardsub)
+                    {
+                        _activeExternalSubPath = dl;
+                        _activeOnlineSubUrl = _onlineSubs[idx].Url;
+                        _activeCloudSubFid = "";
+                        _externalSubIsAutoOnline = true;
+                        _mpv.RemoveExternalSubtitles();
+                        _mpv.AddSubtitle(dl, true);
+                        _mpv.SetSubVisible(true);
+                        _mpv.SetSubScale(_subScale);
+                        _mpv.SetSubDelay(_subDelay);
+                        UpdateSubBtnState();
+                        string shortTitle = System.IO.Path.GetFileNameWithoutExtension(_onlineSubs[idx].Name);
+                        if (shortTitle.Length > 24) shortTitle = shortTitle.Substring(0, 24) + "…";
+                        ShowToast("已自动匹配在线字幕：" + shortTitle);
+                        if (cachedHs != "0")
+                            RunHardsubGuardAsync(gen, _file.Fid, dl);
+                        break;
+                    }
+                }
             }
         }
 
@@ -1294,24 +1773,19 @@ namespace QuarkBoxNative
                 _mpv.SetSaturation(_vidSaturation);
                 _mpv.SetGamma(_vidGamma);
                 _mpv.SetAspectMode(_aspectMode);
+                _mpv.SetAudioChannels(_store.GetPrefStr("audioChannels", "auto-safe"));
                 _mpv.SetHwdec(_hwdecEnabled);
                 SetPillBtnText(_speedBtn, _speed.ToString("0.##", CultureInfo.InvariantCulture) + "×");
                 UpdateSettingsBtnState();
                 UpdateVolumeIcon();
 
-                _mpv.LoadMedia(ResolvePlayableUrl(_currentVariant), startSec);
+                PrepareSubtitleForStream();
+                string playUrl = ResolvePlayableUrl(_currentVariant);
+                CommitActiveProxyUrl();
+                _mpv.LoadMedia(playUrl, startSec);
 
-                // Auto-download & load best-matched cloud subtitle, OR auto-pick best embedded subtitle!
-                if (_cloudSubs.Count > 0)
-                {
-                    var defSub = PickBestSubtitleForFile(_cloudSubs, _file);
-                    if (defSub != null)
-                        await AttachCloudSubtitleAsync(defSub, gen, true);
-                }
-                else
-                {
-                    await EnsureBestEmbeddedSubtitleAsync(gen);
-                }
+                // Priority (1) Embedded soft track -> (2) Explicit cloud folder sub -> (3) Hardsub check -> (4) Online fallback
+                await EnsureBestEmbeddedSubtitleAsync(gen);
             }
             catch (Exception ex)
             {
@@ -1323,51 +1797,42 @@ namespace QuarkBoxNative
 
         private static SubtitleTrack PickBestSubtitleForFile(List<SubtitleTrack> subs, MediaFile file)
         {
-            if (subs == null || subs.Count == 0) return null;
-            if (file != null && file.Episode.HasValue)
-            {
-                int ep = file.Episode.Value;
-                var epRegex = new System.Text.RegularExpressions.Regex(@"(?:[Ee][Pp]?0?" + ep + @"\b|第\s*0?" + ep + @"\s*[集话話])");
-                var epHit = subs.Find(delegate(SubtitleTrack s) { return epRegex.IsMatch(s.Name ?? ""); });
-                if (epHit != null) return epHit;
-            }
-            if (file != null && !string.IsNullOrEmpty(file.Name))
-            {
-                string prefix = System.IO.Path.GetFileNameWithoutExtension(file.Name).ToLowerInvariant();
-                if (prefix.Length > 18) prefix = prefix.Substring(0, 18);
-                if (prefix.Length >= 4)
-                {
-                    var prefHit = subs.Find(delegate(SubtitleTrack s)
-                    {
-                        return (s.Name ?? "").ToLowerInvariant().StartsWith(prefix);
-                    });
-                    if (prefHit != null) return prefHit;
-                }
-            }
-            return subs.Find(delegate(SubtitleTrack s) { return s.IsDefault; }) ?? subs[0];
+            return MediaParser.PickBestSubtitleForFile(subs, file, file != null && file.Episode.HasValue);
         }
 
-        private async Task AttachCloudSubtitleAsync(SubtitleTrack sub, int gen, bool silent = false)
+        private async Task AttachCloudSubtitleAsync(SubtitleTrack sub, int gen, bool silent = false, bool isManual = true)
         {
             if (sub == null) return;
+            int rev = _subtitleRevision;
             try
             {
                 string localPath = (sub.Provider == "115" && _net115 != null)
                     ? await _net115.DownloadSubtitleToLocalAsync(sub)
                     : await _quark.DownloadSubtitleToLocalAsync(sub);
-                if (gen != _loadGeneration || string.IsNullOrEmpty(localPath)) return;
+                if (gen != _loadGeneration || rev != _subtitleRevision) return;
+                if (!isManual && (_userManualSubOverride || !_subEnabled || _detectedHardsub)) return;
+                if (string.IsNullOrEmpty(localPath)) return;
+                if (isManual)
+                {
+                    _userManualSubOverride = true;
+                    _subtitleRevision++;
+                    if (_file != null) _store.SavePref("hardsub:" + _file.Fid, "");
+                }
+                _externalSubIsAutoOnline = false;
                 _activeExternalSubPath = localPath;
                 _activeCloudSubFid = sub.Fid;
+                _activeOnlineSubUrl = "";
                 _subEnabled = true;
 
                 // Wait until mpv has opened the video stream before calling sub-add
                 for (int i = 0; i < 40; i++)
                 {
-                    if (gen != _loadGeneration) return;
+                    if (gen != _loadGeneration || rev != _subtitleRevision) return;
                     if (_mpv.GetDuration() > 0 && _mpv.GetInt64("video-params/w", 0) > 0) break;
                     await Task.Delay(250);
                 }
-                if (gen != _loadGeneration) return;
+                if (gen != _loadGeneration || rev != _subtitleRevision) return;
+                _mpv.RemoveExternalSubtitles();
                 _mpv.AddSubtitle(localPath, true);
                 _mpv.SetSubScale(_subScale);
                 _mpv.SetSubDelay(_subDelay);
@@ -1393,9 +1858,11 @@ namespace QuarkBoxNative
             var preTracks = _mpv.GetTracks();
             var activeAudio = preTracks.Find(delegate(MpvTrackInfo t) { return t.Type == "audio" && t.Selected; });
             var activeEmbSub = preTracks.Find(delegate(MpvTrackInfo t) { return t.Type == "sub" && t.Selected && !t.External; });
-            string keepAudioKey = activeAudio != null ? (activeAudio.Lang + "|" + activeAudio.Title) : "";
+            string keepAudioKey = (activeAudio != null && (!string.IsNullOrEmpty(activeAudio.Lang) || !string.IsNullOrEmpty(activeAudio.Title)))
+                ? (activeAudio.Lang + "|" + activeAudio.Title) : "";
             string keepEmbSubKey = (activeEmbSub != null && string.IsNullOrEmpty(_activeExternalSubPath))
                 ? (activeEmbSub.Lang + "|" + activeEmbSub.Title) : "";
+            bool wasAutoOnline = _externalSubIsAutoOnline && !_userManualSubOverride;
 
             _currentVariant = target;
             _store.SavePref("quality", target.Resolution);
@@ -1419,37 +1886,44 @@ namespace QuarkBoxNative
                 ApplyHeadersForCurrentVariant();
                 _reattachSubPending = !string.IsNullOrEmpty(_activeExternalSubPath);
                 string playUrl = ResolvePlayableUrl(_currentVariant);
+                CommitActiveProxyUrl();
+                PrepareSubtitleForStream();
                 _mpv.LoadMedia(playUrl, keepTime);
                 if (wasPaused) _mpv.SetPaused(true);
 
-                // Wait for new stream URL to load, then restore subtitle state (including OFF!), audio track & speed
+                // Wait for new stream URL to load, then enforce single-subtitle state, audio track & speed
                 string targetUrl = playUrl;
-                for (int i = 0; i < 40; i++)
+                await Task.Delay(350);
+                for (int i = 0; i < 64; i++)
                 {
                     if (gen != _loadGeneration) return;
                     await Task.Delay(250);
                     string curPath = _mpv.GetString("path") ?? "";
-                    if (curPath == targetUrl && _mpv.GetDuration() > 0 && _mpv.GetInt64("video-params/w", 0) > 0)
+                    if ((curPath == targetUrl || i >= 4) && _mpv.GetDuration() > 0 && _mpv.GetInt64("video-params/w", 0) > 0)
                     {
+                        await Task.Delay(450);
+                        if (gen != _loadGeneration) return;
                         _mpv.SetSpeed(_speed);
-                        if (!_subEnabled)
+
+                        var postSubs = _mpv.GetTracks().FindAll(delegate(MpvTrackInfo t) { return t.Type == "sub" && !t.External; });
+                        if (!_subEnabled && (_userManualSubOverride || postSubs.Count == 0))
                         {
                             _mpv.SetSubTrack(0);
                             _mpv.SetSubVisible(false);
                         }
-                        else if (_reattachSubPending && !string.IsNullOrEmpty(_activeExternalSubPath))
+                        else if (postSubs.Count > 0 && !(_detectedHardsub && !_userManualSubOverride) &&
+                                 (!_subEnabled || wasAutoOnline || string.IsNullOrEmpty(_activeExternalSubPath)))
                         {
-                            _mpv.AddSubtitle(_activeExternalSubPath, true);
-                            _mpv.SetSubScale(_subScale);
-                            _mpv.SetSubDelay(_subDelay);
-                        }
-                        else
-                        {
-                            var postSubs = _mpv.GetTracks().FindAll(delegate(MpvTrackInfo t) { return t.Type == "sub" && !t.External; });
+                            // Target resolution has embedded soft subtitle: drop auto-online fallback and use embedded soft sub
+                            _subEnabled = true;
+                            _activeExternalSubPath = "";
+                            _activeOnlineSubUrl = "";
+                            _externalSubIsAutoOnline = false;
+                            _mpv.RemoveExternalSubtitles();
                             var matchSub = !string.IsNullOrEmpty(keepEmbSubKey)
                                 ? postSubs.Find(delegate(MpvTrackInfo t) { return (t.Lang + "|" + t.Title) == keepEmbSubKey; })
                                 : null;
-                            if (matchSub == null && postSubs.Count > 0)
+                            if (matchSub == null)
                                 matchSub = postSubs.Find(IsChineseSubTrack) ?? postSubs[0];
                             if (matchSub != null)
                             {
@@ -1459,16 +1933,45 @@ namespace QuarkBoxNative
                                 _mpv.SetSubDelay(_subDelay);
                             }
                         }
+                        else if (_reattachSubPending && !string.IsNullOrEmpty(_activeExternalSubPath))
+                        {
+                            _mpv.RemoveExternalSubtitles();
+                            _mpv.AddSubtitle(_activeExternalSubPath, true);
+                            _mpv.SetSubVisible(true);
+                            _mpv.SetSubScale(_subScale);
+                            _mpv.SetSubDelay(_subDelay);
+                        }
+                        else
+                        {
+                            bool attached = false;
+                            if (_cloudSubs.Count > 0)
+                            {
+                                bool isTvSub = _item != null && _item.Kind == "tv";
+                                var defSub = MediaParser.PickBestSubtitleForFile(_cloudSubs, _file, isTvSub);
+                                if (defSub != null)
+                                {
+                                    await AttachCloudSubtitleAsync(defSub, gen, true, false);
+                                    attached = true;
+                                }
+                            }
+                            if (!attached && !_detectedHardsub)
+                            {
+                                await EnsureOnlineSubtitleFallbackAsync(gen, true);
+                            }
+                        }
 
+                        var postAudios = _mpv.GetTracks().FindAll(delegate(MpvTrackInfo t) { return t.Type == "audio"; });
                         if (!string.IsNullOrEmpty(keepAudioKey))
                         {
-                            var postAudios = _mpv.GetTracks().FindAll(delegate(MpvTrackInfo t) { return t.Type == "audio"; });
                             var matchAud = postAudios.Find(delegate(MpvTrackInfo t) { return (t.Lang + "|" + t.Title) == keepAudioKey; });
                             if (matchAud != null && !matchAud.Selected)
                                 _mpv.SetAudioTrack(matchAud.Id);
                         }
+                        else if (postAudios.Count > 0 && !postAudios.Exists(delegate(MpvTrackInfo t) { return t.Selected; }))
+                        {
+                            _mpv.SetAudioTrack(postAudios[0].Id);
+                        }
 
-                        _reattachSubPending = false;
                         UpdateSubBtnState();
                         HideLoading();
                         break;
@@ -1480,6 +1983,11 @@ namespace QuarkBoxNative
             {
                 HideLoading();
                 ShowError("切换清晰度失败：" + ex.Message);
+            }
+            finally
+            {
+                _reattachSubPending = false;
+                UpdateSubDragZone();
             }
         }
 
@@ -1527,10 +2035,11 @@ namespace QuarkBoxNative
                 }
             }
 
-            // Show audio button if >1 audio track
+            // Show audio button whenever at least 1 audio track is available
             var tracks = _mpv.GetTracks();
+            UpdateSubBtnState(tracks);
             int audioCount = tracks.Count(delegate(MpvTrackInfo t) { return t.Type == "audio"; });
-            _audioBtn.Visibility = audioCount > 1 ? Visibility.Visible : Visibility.Collapsed;
+            _audioBtn.Visibility = audioCount >= 1 ? Visibility.Visible : Visibility.Collapsed;
 
             // Update timeline visuals & live cinema clock
             double displayPos = _isDraggingSeek ? _dragSeekTime : pos;
@@ -1587,10 +2096,169 @@ namespace QuarkBoxNative
                 _resBadge.Text = _currentVariant.DisplayLabel;
         }
 
-        private void UpdateSubBtnState()
+        private void UpdateSubBtnState(List<MpvTrackInfo> tracks = null)
         {
-            bool active = _subEnabled && (_mpv.GetTracks().Any(delegate(MpvTrackInfo t) { return t.Type == "sub" && t.Selected; }) || !string.IsNullOrEmpty(_activeExternalSubPath));
+            bool fromPoll = tracks != null;
+            if (tracks == null) tracks = _mpv.GetTracks();
+            bool external = tracks.Exists(delegate(MpvTrackInfo t) { return t.Type == "sub" && t.Selected && t.External; });
+            if (fromPoll && external == _selectedSubIsExternal) return;
+            _selectedSubIsExternal = external;
+            bool active = _subEnabled && (!string.IsNullOrEmpty(_activeExternalSubPath) ||
+                tracks.Exists(delegate(MpvTrackInfo t) { return t.Type == "sub" && t.Selected; }));
             SetPillBtnText(_subBtn, "字幕", "subtitles", active);
+            ApplySubPosition();
+            if (_openPopup == "sub") OpenPopup("sub");
+        }
+
+        private bool IsExternalSubtitleActive()
+        {
+            return _subEnabled && (!string.IsNullOrEmpty(_activeExternalSubPath) || _selectedSubIsExternal);
+        }
+
+        private void PrepareSubtitleForStream()
+        {
+            // A new stream can select an embedded track before the external file is reattached.
+            _selectedSubIsExternal = false;
+            _mpv.SetSubPos(100.0);
+            _mpv.SetSubAlignX("center");
+            UpdateSubDragZone();
+        }
+
+        private void ApplySubPosition()
+        {
+            bool external = IsExternalSubtitleActive() && (!_reattachSubPending || _selectedSubIsExternal);
+            _mpv.SetSubPos(external ? _subPos : 100.0);
+            _mpv.SetSubAlignX(external ? _subAlignX : "center");
+            if (external && (Math.Abs(_subPos - 100.0) > 0.5 || _subAlignX != "center"))
+                _mpv.SetSubAssOverride("force");
+            else
+                _mpv.SetSubAssOverride("no");
+            UpdateSubDragZone();
+        }
+
+        private void SaveSubPosition()
+        {
+            _store.SavePref("subPos", _subPos);
+            _store.SavePref("subAlignX", _subAlignX);
+        }
+
+        private void TuneSubPosition(double delta)
+        {
+            if (!IsExternalSubtitleActive()) return;
+            _subPos = MpvVideoHost.ClampSubPos(_subPos + delta);
+            ApplySubPosition();
+            SaveSubPosition();
+            OpenPopup("sub");
+        }
+
+        private void ResetSubPosition()
+        {
+            if (!IsExternalSubtitleActive()) return;
+            _subPos = 100.0;
+            _subAlignX = "center";
+            ApplySubPosition();
+            SaveSubPosition();
+            if (_openPopup == "sub") OpenPopup("sub");
+            ShowToast("已重置字幕位置");
+        }
+
+        private void UpdateSubDragZone()
+        {
+            bool visible = _root.IsVisible && IsExternalSubtitleActive() && (!_reattachSubPending || _selectedSubIsExternal) &&
+                _popupBackdrop.Visibility != Visibility.Visible && _popupContainer.Visibility != Visibility.Visible &&
+                _episodeDrawer.Visibility != Visibility.Visible && _errorOverlay.Visibility != Visibility.Visible;
+            if (!visible)
+            {
+                _subClickTimer.Stop();
+                if (_subDragZone.IsMouseCaptured) _subDragZone.ReleaseMouseCapture();
+            }
+            _subDragZone.IsEnabled = visible;
+            _subDragZone.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            if (visible) LayoutSubDragZone();
+        }
+
+        private void LayoutSubDragZone()
+        {
+            if (_subDragZone.Visibility != Visibility.Visible) return;
+            double h = _root.ActualHeight;
+            double height = _subDragZone.Height;
+            double bottom = Math.Max(0, h - height - (_uiVisible ? _bottomBar.ActualHeight + _bottomBar.Margin.Bottom : 0));
+            double top = _uiVisible ? Math.Min(bottom, _topBar.ActualHeight) : 0;
+            // Account for mpv's 48-unit lower margin and half a line on its 720-unit subtitle canvas.
+            double y = h * (_subPos / 100.0 - 0.10) - height / 2;
+            _subDragZone.Width = Math.Min(460, _root.ActualWidth * 0.40);
+            _subDragZone.HorizontalAlignment = _subAlignX == "left" ? HorizontalAlignment.Left :
+                _subAlignX == "right" ? HorizontalAlignment.Right : HorizontalAlignment.Center;
+            _subDragZone.Margin = new Thickness(0, Math.Max(top, Math.Min(bottom, y)), 0, 0);
+        }
+
+        private static readonly Brush SubDragOutline = new SolidColorBrush(Color.FromArgb(110, 255, 191, 79));
+
+        private void UpdateSubDragHint()
+        {
+            bool show = _subDragZone.IsMouseOver || _subDragZone.IsMouseCaptured;
+            _subDragZone.BorderBrush = show ? SubDragOutline : Brushes.Transparent;
+            _subDragZone.Child.Visibility = show ? Visibility.Visible : Visibility.Hidden;
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern uint GetDoubleClickTime();
+
+        private void OnSubMouseDown(object sender, MouseButtonEventArgs e)
+        {
+            e.Handled = true;
+            _lastClickAt = DateTime.MinValue;
+            _subDoubleClick = _subClickTimer.IsEnabled && e.ClickCount > 1;
+            _subClickTimer.Stop();
+            _subDragStart = e.GetPosition(_root);
+            _subDragStartPos = _subPos;
+            _subDragStartAlign = _subAlignX;
+            _subDragging = false;
+            _subDragZone.CaptureMouse();
+        }
+
+        private void OnSubMouseMove(object sender, MouseEventArgs e)
+        {
+            if (!_subDragZone.IsMouseCaptured || e.LeftButton != MouseButtonState.Pressed) return;
+            e.Handled = true;
+            MoveSubtitle(e.GetPosition(_root));
+        }
+
+        private void MoveSubtitle(Point point)
+        {
+            Vector delta = point - _subDragStart;
+            if (!_subDragging && delta.LengthSquared <= 36) return;
+            _subDragging = true;
+            _subPos = MpvVideoHost.ClampSubPos(_subDragStartPos + delta.Y * 100.0 / Math.Max(1, _root.ActualHeight));
+            _mpv.SetSubPos(_subPos);
+
+            // One deliberate sideways step moves to the adjacent alignment.
+            double step = Math.Max(48, _root.ActualWidth * 0.12);
+            int start = _subDragStartAlign == "left" ? -1 : _subDragStartAlign == "right" ? 1 : 0;
+            int offset = start + (int)(delta.X / step);
+            string align = offset < 0 ? "left" : offset > 0 ? "right" : "center";
+            if (align != _subAlignX)
+            {
+                _subAlignX = align;
+                _mpv.SetSubAlignX(align);
+            }
+            LayoutSubDragZone();
+        }
+
+        private void OnSubMouseUp(object sender, MouseButtonEventArgs e)
+        {
+            if (!_subDragZone.IsMouseCaptured) return;
+            e.Handled = true;
+            MoveSubtitle(e.GetPosition(_root));
+            bool dragged = _subDragging;
+            // LostMouseCapture commits a drag once, including interrupted captures.
+            _subDragZone.ReleaseMouseCapture();
+            if (dragged)
+            {
+                if (_uiVisible) WakeUi();
+            }
+            else if (_subDoubleClick) ResetSubPosition();
+            else _subClickTimer.Start();
         }
 
         private void UpdateVolumeIcon()
@@ -1855,7 +2523,7 @@ namespace QuarkBoxNative
 
         private void BuildAudioPopup()
         {
-            AddPopupHeader("音轨切换");
+            AddPopupHeader("音轨与声道设置");
             var audios = _mpv.GetTracks().FindAll(delegate(MpvTrackInfo t) { return t.Type == "audio"; });
             foreach (var a in audios)
             {
@@ -1867,6 +2535,15 @@ namespace QuarkBoxNative
                     ClosePopups();
                 });
             }
+            bool stereoOn = string.Equals(_store.GetPrefStr("audioChannels", "auto-safe"), "stereo", StringComparison.OrdinalIgnoreCase);
+            AddPopupItem("多声道转立体声 (修复无声)", stereoOn ? "已开启" : "关闭", stereoOn, delegate
+            {
+                string next = stereoOn ? "auto-safe" : "stereo";
+                _mpv.SetAudioChannels(next);
+                _store.SavePref("audioChannels", next);
+                ShowToast(stereoOn ? "已恢复自动声道布局" : "已强制下混为 2.0 立体声");
+                ClosePopups();
+            });
         }
 
         private void ToggleStatsOverlay()
@@ -2225,6 +2902,7 @@ namespace QuarkBoxNative
                     {
                         _subEnabled = true;
                         _activeCloudSubFid = "";
+                        _activeOnlineSubUrl = "";
                         _activeExternalSubPath = "";
                         SwitchResolution(rawVar);
                     });
@@ -2235,26 +2913,47 @@ namespace QuarkBoxNative
             AddPopupItem("关闭字幕", "", !anyActive, delegate
             {
                 _subEnabled = false;
+                _userManualSubOverride = true;
+                _subtitleRevision++;
+                _externalSubIsAutoOnline = false;
                 _activeCloudSubFid = "";
+                _activeOnlineSubUrl = "";
                 _activeExternalSubPath = "";
                 _mpv.SetSubTrack(0);
                 _mpv.SetSubVisible(false);
+                _mpv.RemoveExternalSubtitles();
                 UpdateSubBtnState();
                 ShowToast("已关闭字幕");
                 ClosePopups();
             });
 
-            // 1. Quark Cloud external subtitles
-            foreach (var cs in _cloudSubs)
+            if (_detectedHardsub)
+            {
+                _popupContent.Children.Add(new TextBlock
+                {
+                    Text = "已检测到画面内嵌硬字幕（已自动停用重叠外挂，仍可手动切换）",
+                    FontSize = 11.5,
+                    Foreground = CinemaTheme.Accent2Brush,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(10, 4, 10, 6)
+                });
+            }
+
+            // 1. Cloud external subtitles (sorted: exact episode matches first, ALL files selectable!)
+            bool isTvItem = _item != null && _item.Kind == "tv";
+            var orderedCloudSubs = MediaParser.SortSubtitlesForFile(_cloudSubs, _file, isTvItem);
+            foreach (var cs in orderedCloudSubs)
             {
                 var lcs = cs;
                 bool active = _subEnabled && _activeCloudSubFid == lcs.Fid && anyActive;
+                int sc = MediaParser.ScoreSubtitleForFile(lcs, _file, isTvItem);
                 string shortName = System.IO.Path.GetFileNameWithoutExtension(lcs.Name);
-                AddPopupItem(shortName, "网盘 · " + lcs.Ext.ToUpperInvariant(), active, async delegate
+                string tag = (isTvItem && sc >= 450 ? "本集 · " : "网盘 · ") + lcs.Ext.ToUpperInvariant();
+                AddPopupItem(shortName, tag, active, async delegate
                 {
                     ClosePopups();
                     ShowToast("正在加载网盘字幕…");
-                    await AttachCloudSubtitleAsync(lcs, _loadGeneration, false);
+                    await AttachCloudSubtitleAsync(lcs, _loadGeneration, false, true);
                 });
             }
 
@@ -2268,8 +2967,14 @@ namespace QuarkBoxNative
                 AddPopupItem(lms.DisplayName, lms.External ? "本地" : "内挂", _subEnabled && lms.Selected, delegate
                 {
                     _subEnabled = true;
+                    _userManualSubOverride = true;
+                    _subtitleRevision++;
+                    _externalSubIsAutoOnline = false;
+                    if (_file != null) _store.SavePref("hardsub:" + _file.Fid, "");
                     _activeCloudSubFid = "";
+                    _activeOnlineSubUrl = "";
                     _activeExternalSubPath = lms.External ? (lms.ExternalFilename ?? "") : "";
+                    if (!lms.External) _mpv.RemoveExternalSubtitles();
                     _mpv.SetSubTrack(lms.Id);
                     _mpv.SetSubVisible(true);
                     UpdateSubBtnState();
@@ -2277,6 +2982,34 @@ namespace QuarkBoxNative
                     ClosePopups();
                 });
             }
+
+            // 2.5 Online matched subtitles (auto-fetched for 4K/2K/1080P/720P transcode or raw streams)
+            if (_onlineSubs.Count > 0)
+            {
+                _popupContent.Children.Add(new Border { Height = 1, Background = CinemaTheme.LineBrush, Margin = new Thickness(4, 6, 4, 6) });
+                int showMax = Math.Min(10, _onlineSubs.Count);
+                for (int oi = 0; oi < showMax; oi++)
+                {
+                    var los = _onlineSubs[oi];
+                    bool active = _subEnabled && _activeOnlineSubUrl == los.Url && anyActive;
+                    string shortName = System.IO.Path.GetFileNameWithoutExtension(los.Name);
+                    string tag = "在线 · " + los.Language + " · " + los.Ext.ToUpperInvariant();
+                    AddPopupItem(shortName, tag, active, async delegate
+                    {
+                        ClosePopups();
+                        ShowToast("正在下载在线字幕…");
+                        await AttachOnlineSubtitleAsync(los, _loadGeneration, false, true);
+                    });
+                }
+            }
+
+            AddPopupItem(_onlineSubSearching ? "正在搜索在线字幕…" : "搜索 / 刷新在线字幕", "115 / 迅雷云端匹配", false, async delegate
+            {
+                int g = _loadGeneration;
+                await EnsureOnlineSubtitleFallbackAsync(g, false, true);
+                if (g == _loadGeneration)
+                    OpenPopup("sub");
+            });
 
             // 3. Load local subtitle file button
             AddPopupItem("+ 加载本地字幕文件…", "SRT / ASS / VTT", false, delegate
@@ -2318,9 +3051,18 @@ namespace QuarkBoxNative
                     OpenPopup("sub");
                 }));
 
+            bool external = IsExternalSubtitleActive();
+            if (external)
+            {
+                _popupContent.Children.Add(BuildTuneRow("位置", Math.Round(_subPos) + "%",
+                    delegate { TuneSubPosition(-5.0); }, delegate { TuneSubPosition(5.0); }));
+                AddPopupItem("重置位置", "底部居中", false, ResetSubPosition);
+            }
+
             _popupContent.Children.Add(new TextBlock
             {
-                Text = "提示：也可以直接把本地 .ass / .srt 字幕文件拖进播放画面",
+                Text = external ? "也可直接按住画面中的外挂字幕拖动 · 双击复位" :
+                    "提示：也可以直接把本地 .ass / .srt 字幕文件拖进播放画面",
                 FontSize = 11,
                 Foreground = CinemaTheme.Muted2Brush,
                 TextWrapping = TextWrapping.Wrap,
@@ -2406,9 +3148,15 @@ namespace QuarkBoxNative
             {
                 byte[] bytes = File.ReadAllBytes(filePath);
                 string utf8Path = _store.SaveSubtitleUtf8("local:" + filePath, System.IO.Path.GetFileName(filePath), bytes);
+                _userManualSubOverride = true;
+                _subtitleRevision++;
+                _externalSubIsAutoOnline = false;
+                if (_file != null) _store.SavePref("hardsub:" + _file.Fid, "");
                 _activeExternalSubPath = utf8Path;
                 _activeCloudSubFid = "";
+                _activeOnlineSubUrl = "";
                 _subEnabled = true;
+                _mpv.RemoveExternalSubtitles();
                 _mpv.AddSubtitle(utf8Path, true);
                 _mpv.SetSubScale(_subScale);
                 _mpv.SetSubDelay(_subDelay);
@@ -2537,6 +3285,7 @@ namespace QuarkBoxNative
 
         private void OnRootMouseDown(object sender, MouseButtonEventArgs e)
         {
+            if (e.Handled || _subDragZone.IsMouseOver || _subDragZone.IsMouseCaptured) return;
             // Ignore clicks inside bars, stats card, or popups
             if (_topBar.IsMouseOver || _bottomBar.IsMouseOver || _popupContainer.IsMouseOver || _episodeDrawer.IsMouseOver || _errorOverlay.IsMouseOver || _statsCard.IsMouseOver)
                 return;
@@ -2563,7 +3312,8 @@ namespace QuarkBoxNative
 
         private void OnOverlayKeyDown(object sender, KeyEventArgs e)
         {
-            switch (e.Key)
+            Key key = (e.Key == Key.ImeProcessed) ? e.ImeProcessedKey : e.Key;
+            switch (key)
             {
                 case Key.Escape:
                     e.Handled = true;
@@ -2673,6 +3423,13 @@ namespace QuarkBoxNative
             _pollTimer.Stop();
             _hideTimer.Stop();
             _mpv.StopPlayback();
+            string prevProxy = _activeProxyUrl ?? "";
+            _activeProxyUrl = "";
+            _pendingProxyUrl = "";
+            if (!string.IsNullOrEmpty(prevProxy))
+            {
+                try { LocalStreamProxy.Instance.UnregisterStream(prevProxy); } catch { }
+            }
             ClosePopups();
             Hide();
             if (_onCloseRequested != null) _onCloseRequested();
@@ -2689,6 +3446,7 @@ namespace QuarkBoxNative
         {
             if (_uiVisible == visible) return;
             _uiVisible = visible;
+            LayoutSubDragZone();
             _topBar.IsHitTestVisible = visible;
             _bottomArea.IsHitTestVisible = visible;
             var dur = TimeSpan.FromMilliseconds(visible ? 240 : 320);

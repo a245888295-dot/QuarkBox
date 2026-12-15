@@ -13,10 +13,31 @@ public final class LibraryScanner {
         self.meta = meta
     }
 
+    // Validate the generation and commit in the same actor turn as cancelScan().
+    @MainActor
+    private func commit(
+        _ items: [MediaItem],
+        initialScan: Bool = false,
+        isCurrent: @MainActor @Sendable () -> Bool,
+        onLibraryUpdate: @Sendable ([MediaItem]) -> Void
+    ) -> Bool {
+        guard !Task.isCancelled, isCurrent() else { return false }
+        store.library = items
+        store.saveLibrary()
+        if initialScan {
+            store.config.lastScanAt = JsonHelper.nowMs()
+            store.saveConfig()
+        }
+        onLibraryUpdate(items)
+        return true
+    }
+
     public func scanAll(
+        isCurrent: @escaping @MainActor @Sendable () -> Bool = { true },
         onProgress: @escaping @Sendable (ScanProgress) -> Void,
         onLibraryUpdate: @escaping @Sendable ([MediaItem]) -> Void
     ) async throws -> [MediaItem] {
+        guard !Task.isCancelled, await isCurrent() else { throw CancellationError() }
         var progress = ScanProgress(running: true, phase: "正在准备扫描…", detail: "")
         onProgress(progress)
 
@@ -28,13 +49,14 @@ public final class LibraryScanner {
         }
 
         var oldByKey: [String: MediaItem] = [:]
-        var oldLockedByFid: [String: MediaItem] = [:]
+        var oldByFile: [String: MediaItem] = [:]
+        func fileKey(_ file: MediaFile) -> String {
+            "\(file.provider.isEmpty ? "quark" : file.provider.lowercased()):\(file.fid)"
+        }
         for it in store.library {
             oldByKey[it.key] = it
-            if it.manualLocked {
-                for f in it.files where !f.fid.isEmpty {
-                    oldLockedByFid[f.fid] = it
-                }
+            for f in it.files where !f.fid.isEmpty {
+                oldByFile[fileKey(f)] = it
             }
         }
 
@@ -67,14 +89,16 @@ public final class LibraryScanner {
                 let entries = prov == "115"
                     ? try await net115.listDir(cid: cur.fid)
                     : try await quark.listDir(fid: cur.fid)
+                guard !Task.isCancelled, await isCurrent() else { throw CancellationError() }
                 for var entry in entries {
                     entry.path = cur.path + "/" + entry.name
                     entry.provider = prov
                     if entry.isDir {
+                        if entry.name.caseInsensitiveCompare(QuarkClient.syncFolderName) == .orderedSame { continue }
                         queue.append((entry.fid, entry.path, cur.depth + 1))
                     } else {
                         progress.scannedFiles += 1
-                        if MediaParser.isVideo(entry.name) {
+                        if MediaParser.isVideoOrDisc(entry.name) {
                             allVideos.append(entry)
                             progress.videosFound += 1
                         } else if MediaParser.isSubtitle(entry.name) {
@@ -89,18 +113,13 @@ public final class LibraryScanner {
         let rootName = roots.count == 1 ? roots[0].name : "多个目录"
         let grpRes = MediaParser.groupMediaWithIntent(videos: allVideos, subs: allSubs, rootName: rootName, smartIntentFilter: true)
         let totalFilteredNoise = grpRes.filteredNoiseCount
-        var finalList = Self.mergeDuplicatesByMeta(grpRes.items)
+        // Restore locks and source IDs before any title-based merge.
+        var finalList = grpRes.items
         for i in 0..<finalList.count {
             var it = finalList[i]
-            let lockedPrev: MediaItem? = {
-                if let p = oldByKey[it.key], p.manualLocked { return p }
-                for f in it.files {
-                    if let p = oldLockedByFid[f.fid] { return p }
-                }
-                return nil
-            }()
-
-            if let prev = lockedPrev {
+            let matches = it.files.compactMap { oldByFile[fileKey($0)] }
+            let previous = matches.first(where: { $0.manualLocked }) ?? matches.first ?? oldByKey[it.key]
+            if let prev = previous, prev.manualLocked {
                 it.manualLocked = true
                 if !prev.title.isEmpty { it.title = prev.title }
                 if !prev.kind.isEmpty { it.kind = prev.kind }
@@ -109,7 +128,7 @@ public final class LibraryScanner {
                 it.meta = prev.meta
                 if !prev.cover.isEmpty { it.cover = prev.cover }
                 if !prev.coverRemote.isEmpty { it.coverRemote = prev.coverRemote }
-            } else if let prev = oldByKey[it.key], let pm = prev.meta,
+            } else if let prev = previous, let pm = prev.meta,
                       MetadataService.isMetaConsistentWithLocal(item: it, meta: pm) {
                 it.meta = pm
                 if !prev.cover.isEmpty { it.cover = prev.cover }
@@ -121,54 +140,22 @@ public final class LibraryScanner {
             }
             finalList[i] = it
         }
+        finalList = Self.mergeDuplicatesByMeta(finalList)
         finalList.sort { $0.addedAt > $1.addedAt }
         progress.totalItems = finalList.count
 
         // Persist & display scanned items immediately before matching posters
-        store.library = finalList
-        store.config.lastScanAt = JsonHelper.nowMs()
-        store.saveLibrary()
-        store.saveConfig()
-        onLibraryUpdate(finalList)
+        guard await commit(finalList, initialScan: true, isCurrent: isCurrent, onLibraryUpdate: onLibraryUpdate)
+        else { throw CancellationError() }
 
         if store.config.autoMatch {
-            let needIndices = finalList.indices.filter { idx in
-                let it = finalList[idx]
-                if it.manualLocked { return false }
-                if let m = it.meta, !MetadataService.isMetaConsistentWithLocal(item: it, meta: m) { return true }
-                return it.meta == nil || store.resolveLocalCoverPath(for: it) == nil
-            }
-            if !needIndices.isEmpty {
-                progress.phase = "正在精准匹配影视海报…"
-                progress.totalItems = needIndices.count
-                for (step, idx) in needIndices.enumerated() {
-                    try Task.checkCancellation()
-                    if let m = finalList[idx].meta, !MetadataService.isMetaConsistentWithLocal(item: finalList[idx], meta: m) {
-                        finalList[idx].title = finalList[idx].rawTitle.isEmpty ? finalList[idx].title : finalList[idx].rawTitle
-                        finalList[idx].meta = nil
-                        finalList[idx].cover = ""
-                        finalList[idx].coverRemote = ""
-                    }
-                    progress.detail = "(\(step + 1)/\(needIndices.count)) \(finalList[idx].title)"
-                    onProgress(progress)
-                    _ = await meta.matchAndApply(item: &finalList[idx])
-                    progress.matchedCount = step + 1
-                    onProgress(progress)
-                    store.library = finalList
-                    store.saveLibrary()
-                    onLibraryUpdate(finalList)
-                }
-            }
+            progress.phase = "正在精准匹配影视海报…"
+            guard await enrichBatch(&finalList, progress: &progress, isCurrent: isCurrent,
+                                    onProgress: onProgress, onLibraryUpdate: onLibraryUpdate)
+            else { throw CancellationError() }
         }
 
-        let deduped = Self.mergeDuplicatesByMeta(finalList)
-        if deduped.count != finalList.count {
-            finalList = deduped
-            store.library = finalList
-            store.saveLibrary()
-            onLibraryUpdate(finalList)
-        }
-
+        guard !Task.isCancelled, await isCurrent() else { throw CancellationError() }
         progress.running = false
         progress.phase = "智能归类完成"
         progress.detail = totalFilteredNoise > 0
@@ -178,6 +165,15 @@ public final class LibraryScanner {
         return finalList
     }
 
+    private static func canMerge(_ a: MediaItem, _ b: MediaItem) -> Bool {
+        guard !a.manualLocked, !b.manualLocked, a.kind == b.kind else { return false }
+        guard let ma = a.meta, let mb = b.meta,
+              !ma.doubanId.isEmpty, !mb.doubanId.isEmpty else { return true }
+        // doubanId also stores IDs returned by other metadata providers.
+        if !ma.source.isEmpty, !mb.source.isEmpty, ma.source != mb.source { return false }
+        return ma.doubanId.caseInsensitiveCompare(mb.doubanId) == .orderedSame
+    }
+
     private static func mergeDuplicatesByMeta(_ items: [MediaItem]) -> [MediaItem] {
         guard items.count > 1 else { return items }
 
@@ -185,18 +181,11 @@ public final class LibraryScanner {
         var titleWork = items
         var titleAbsorbed: Set<Int> = []
         for i in 0..<titleWork.count {
-            if titleAbsorbed.contains(i) { continue }
+            if titleAbsorbed.contains(i) || titleWork[i].manualLocked { continue }
             var keysA = extractComparableTitleKeys(titleWork[i])
             if keysA.isEmpty { continue }
             for j in (i + 1)..<titleWork.count {
-                if titleAbsorbed.contains(j) || titleWork[i].kind != titleWork[j].kind { continue }
-                if let ma = titleWork[i].meta, let mb = titleWork[j].meta,
-                   ma.source == "douban", mb.source == "douban",
-                   !ma.doubanId.isEmpty, !mb.doubanId.isEmpty,
-                   ma.doubanId.caseInsensitiveCompare(mb.doubanId) != .orderedSame,
-                   let ya = titleWork[i].year, let yb = titleWork[j].year, abs(ya - yb) >= 3 {
-                    continue
-                }
+                if titleAbsorbed.contains(j) || !canMerge(titleWork[i], titleWork[j]) { continue }
                 if !areYearsCompatibleForMerge(titleWork[i], titleWork[j]) { continue }
                 let keysB = extractComparableTitleKeys(titleWork[j])
                 if keysA.isDisjoint(with: keysB) { continue }
@@ -218,7 +207,7 @@ public final class LibraryScanner {
             for j in 0..<working.count {
                 if i == j || absorbed.contains(j) { continue }
                 guard let tMeta = working[j].meta, !tMeta.title.isEmpty,
-                      working[j].kind == working[i].kind,
+                      canMerge(working[j], working[i]),
                       MetadataService.matchesWildcardMask(maskedLocalTitle: raw, candTitle: tMeta.title) else { continue }
                 if let uy = working[i].year, let ty = working[j].year, abs(uy - ty) > 6 { continue }
                 if working[i].kind == "tv" && hasSeasonOverlap(working[j], working[i]) && !hasDifferentCloudProvider(working[j], working[i]) { continue }
@@ -236,9 +225,13 @@ public final class LibraryScanner {
         for i in 0..<working.count {
             if absorbed.contains(i) { continue }
             let it = working[i]
-            let mid = it.meta?.doubanId ?? ""
-            let mk = mid.isEmpty ? "" : "\(it.kind):\(mid)"
-            if !mk.isEmpty, let existingIdx = idxByMeta[mk] {
+            if it.manualLocked {
+                out.append(it)
+                continue
+            }
+            let mid = it.meta?.doubanId.lowercased() ?? ""
+            let mk = mid.isEmpty ? "" : "\(it.kind):\(it.meta?.source ?? ""):\(mid)"
+            if !mk.isEmpty, let existingIdx = idxByMeta[mk], canMerge(out[existingIdx], it) {
                 mergeIntoTarget(&out[existingIdx], from: it)
                 continue
             }
@@ -249,7 +242,7 @@ public final class LibraryScanner {
                 guard let bucket = idxByCanon[ck] else { continue }
                 for candIdx in bucket {
                     let cand = out[candIdx]
-                    if cand.kind != it.kind { continue }
+                    if !canMerge(cand, it) { continue }
                     if !areYearsCompatibleForMerge(cand, it) { continue }
                     if it.kind == "tv" && hasSeasonOverlap(cand, it) && !hasDifferentCloudProvider(cand, it) {
                         let mtA = cand.meta.map { MediaParser.normalizeKey(MetadataService.stripSeasonSuffix($0.title)) } ?? ""
@@ -332,7 +325,12 @@ public final class LibraryScanner {
         let preferSrcMeta: Bool
         if let sm = src.meta {
             if let tm = target.meta {
-                preferSrcMeta = (sm.source == "douban" && tm.source != "douban") || (sm.detailLoaded && !tm.detailLoaded)
+                // Keep a known ID so a later title match cannot bridge conflicting IDs.
+                if sm.doubanId.isEmpty != tm.doubanId.isEmpty {
+                    preferSrcMeta = !sm.doubanId.isEmpty
+                } else {
+                    preferSrcMeta = (sm.source == "douban" && tm.source != "douban") || (sm.detailLoaded && !tm.detailLoaded)
+                }
             } else {
                 preferSrcMeta = true
             }
@@ -363,12 +361,12 @@ public final class LibraryScanner {
                 return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
             }
             let seasons = Set(target.files.compactMap { $0.season })
-            if !target.manualLocked && seasons.count >= 2, let mt = target.meta?.title, !mt.isEmpty {
+            if seasons.count >= 2, let mt = target.meta?.title, !mt.isEmpty {
                 let stripped = MetadataService.stripSeasonSuffix(mt)
                 if !stripped.isEmpty { target.title = stripped }
-            } else if !target.manualLocked && preferSrcMeta, let mt = target.meta?.title, !mt.isEmpty {
+            } else if preferSrcMeta, let mt = target.meta?.title, !mt.isEmpty {
                 target.title = mt
-            } else if !target.manualLocked && !MediaParser.hasCjk(target.title) && MediaParser.hasCjk(src.title) {
+            } else if !MediaParser.hasCjk(target.title) && MediaParser.hasCjk(src.title) {
                 target.title = src.title
             }
             if let sy = src.year {
@@ -380,14 +378,10 @@ public final class LibraryScanner {
                 if scA != scB { return scA > scB }
                 return a.size > b.size
             }
-            if !target.manualLocked && !MediaParser.hasCjk(target.title) && MediaParser.hasCjk(src.title) {
+            if !MediaParser.hasCjk(target.title) && MediaParser.hasCjk(src.title) {
                 target.title = src.title
             }
             if target.year == nil, let sy = src.year { target.year = sy }
-        }
-        if src.manualLocked {
-            target.manualLocked = true
-            if !src.title.isEmpty { target.title = src.title }
         }
         if let first = target.files.first {
             target.defaultFid = first.fid
@@ -404,54 +398,137 @@ public final class LibraryScanner {
         }
     }
 
+    private enum BatchEvent: Sendable {
+        case completed(Int, MediaItem, Bool)
+        case flush
+        case stopped
+    }
+
+    private func enrichBatch(
+        _ items: inout [MediaItem],
+        progress: inout ScanProgress,
+        isCurrent: @escaping @MainActor @Sendable () -> Bool,
+        onProgress: @escaping @Sendable (ScanProgress) -> Void,
+        onLibraryUpdate: @escaping @Sendable ([MediaItem]) -> Void
+    ) async -> Bool {
+        guard !Task.isCancelled, await isCurrent() else { return false }
+        var covers = [Int]()
+        var matches = [Int]()
+        for index in items.indices {
+            guard !Task.isCancelled else { return false }
+            let item = items[index]
+            if item.manualLocked { continue }
+            if let existing = item.meta, MetadataService.isMetaConsistentWithLocal(item: item, meta: existing) {
+                if store.resolveLocalCoverPath(for: item) != nil { continue }
+                if !MetadataService.remoteCovers(for: item).isEmpty {
+                    covers.append(index)
+                    continue
+                }
+            }
+            matches.append(index)
+        }
+
+        let total = covers.count + matches.count
+        guard total > 0 else { return true }
+        let config = store.config
+        let useTmdb = config.preferTmdbScraper && !config.tmdbApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let matchLimit = useTmdb ? 8 : 4
+        let coverLimit = 8
+        progress.totalItems = total
+        progress.matchedCount = 0
+        guard !Task.isCancelled, await isCurrent() else { return false }
+        onProgress(progress)
+
+        let meta = self.meta
+        let finished = await meta.withSessionMemo {
+            await withTaskGroup(of: BatchEvent.self, returning: Bool.self) { group in
+                defer { group.cancelAll() }
+                var coverQueue = covers.makeIterator()
+                var matchQueue = matches.makeIterator()
+                var pending = 0
+                var deadline = ContinuousClock.now + .milliseconds(800)
+                var timerActive = false
+
+                // Only the parent writes results back. Refill the same lane on completion.
+                func enqueue(coverOnly: Bool) {
+                    guard !Task.isCancelled,
+                          let index = (coverOnly ? coverQueue.next() : matchQueue.next()) else { return }
+                    let original = items[index]
+                    group.addTask {
+                        guard !Task.isCancelled, await isCurrent() else { return .stopped }
+                        var copy = original
+                        if coverOnly {
+                            _ = await meta.ensureCoverDownloaded(item: &copy)
+                        } else {
+                            if let existing = copy.meta, !MetadataService.isMetaConsistentWithLocal(item: copy, meta: existing) {
+                                if !copy.rawTitle.isEmpty { copy.title = copy.rawTitle }
+                                copy.meta = nil
+                                copy.cover = ""
+                                copy.coverRemote = ""
+                            }
+                            _ = await meta.matchAndApply(item: &copy, fastBatchMode: true)
+                        }
+                        guard !Task.isCancelled, await isCurrent() else { return .stopped }
+                        return .completed(index, copy, coverOnly)
+                    }
+                }
+
+                for _ in 0..<min(coverLimit, covers.count) { enqueue(coverOnly: true) }
+                for _ in 0..<min(matchLimit, matches.count) { enqueue(coverOnly: false) }
+                while progress.matchedCount < total {
+                    guard let event = await group.next(), !Task.isCancelled, await isCurrent() else { return false }
+                    switch event {
+                    case .stopped:
+                        return false
+                    case .flush:
+                        timerActive = false
+                    case let .completed(index, copy, coverOnly):
+                        items[index] = copy
+                        progress.matchedCount += 1
+                        progress.detail = "(\(progress.matchedCount)/\(total)) \(copy.title)"
+                        pending += 1
+                        enqueue(coverOnly: coverOnly)
+                    }
+
+                    if progress.matchedCount == total { break }
+                    if pending > 0 && (pending >= 4 || ContinuousClock.now >= deadline) {
+                        guard await self.commit(items, isCurrent: isCurrent, onLibraryUpdate: onLibraryUpdate)
+                        else { return false }
+                        pending = 0
+                        deadline = ContinuousClock.now + .milliseconds(800)
+                        guard !Task.isCancelled, await isCurrent() else { return false }
+                        onProgress(progress)
+                    }
+                    // A slow request must not hold earlier results past the deadline.
+                    if pending > 0 && !timerActive {
+                        timerActive = true
+                        let wake = deadline
+                        group.addTask {
+                            try? await Task.sleep(until: wake, clock: .continuous)
+                            return .flush
+                        }
+                    }
+                }
+                return true
+            }
+        }
+
+        guard finished, !Task.isCancelled, await isCurrent() else { return false }
+        items = Self.mergeDuplicatesByMeta(items)
+        return await commit(items, isCurrent: isCurrent, onLibraryUpdate: onLibraryUpdate)
+    }
+
     public func enrichUnmatched(
+        isCurrent: @escaping @MainActor @Sendable () -> Bool = { true },
         onProgress: @escaping @Sendable (ScanProgress) -> Void,
         onLibraryUpdate: @escaping @Sendable ([MediaItem]) -> Void
     ) async -> [MediaItem] {
+        guard !Task.isCancelled, await isCurrent() else { return store.library }
         var list = store.library
-        let targets = list.indices.filter { idx in
-            let it = list[idx]
-            if it.manualLocked { return false }
-            if let m = it.meta, !MetadataService.isMetaConsistentWithLocal(item: it, meta: m) { return true }
-            return it.meta == nil || store.resolveLocalCoverPath(for: it) == nil
-        }
-        guard !targets.isEmpty else { return list }
-
-        var progress = ScanProgress(
-            running: true,
-            phase: "正在自动补全海报…",
-            detail: "",
-            matchedCount: 0,
-            totalItems: targets.count
-        )
-        onProgress(progress)
-
-        for (step, idx) in targets.enumerated() {
-            if Task.isCancelled { break }
-            if let m = list[idx].meta, !MetadataService.isMetaConsistentWithLocal(item: list[idx], meta: m) {
-                list[idx].title = list[idx].rawTitle.isEmpty ? list[idx].title : list[idx].rawTitle
-                list[idx].meta = nil
-                list[idx].cover = ""
-                list[idx].coverRemote = ""
-            }
-            progress.detail = "(\(step + 1)/\(targets.count)) \(list[idx].title)"
-            progress.matchedCount = step + 1
-            onProgress(progress)
-            if await meta.matchAndApply(item: &list[idx]) {
-                store.library = list
-                store.saveLibrary()
-                onLibraryUpdate(list)
-            }
-        }
-
-        let deduped = Self.mergeDuplicatesByMeta(list)
-        if deduped.count != list.count {
-            list = deduped
-            store.library = list
-            store.saveLibrary()
-            onLibraryUpdate(list)
-        }
-
+        var progress = ScanProgress(running: true, phase: "正在自动补全海报…", detail: "")
+        guard await enrichBatch(&list, progress: &progress, isCurrent: isCurrent,
+                                onProgress: onProgress, onLibraryUpdate: onLibraryUpdate),
+              !Task.isCancelled, await isCurrent() else { return store.library }
         progress.running = false
         progress.phase = "海报补全完成"
         onProgress(progress)

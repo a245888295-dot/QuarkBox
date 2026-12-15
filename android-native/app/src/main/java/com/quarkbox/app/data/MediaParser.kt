@@ -26,7 +26,7 @@ object MediaParser {
     private val videoExts = setOf(
         "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "ts", "m2ts", "rmvb", "mpg", "mpeg", "vob"
     )
-    private val subExts = setOf("ass", "ssa", "srt", "vtt")
+    private val subExts = setOf("ass", "ssa", "srt", "vtt", "sup", "idx", "sub", "smi", "ttml")
     private val resolutionNums = setOf(480, 720, 1020, 1080, 2160)
 
     private val extraNoiseRegex = Regex(
@@ -48,11 +48,23 @@ object MediaParser {
     private val courseEpisodeRegex = Regex("""第\s*\d{1,3}\s*[讲节课章]""")
 
     private val genericDirRegex = Regex(
-        """^(来自[：:]分享|我的网盘|全部文件|夸克全部文件|115\s*全部文件|115\s*根目录|夸克根目录|网盘根目录|我的资源|影视库|影视资源|电影合集|剧集合集|电视剧合集|动漫合集|综艺合集|纪录片合集|电影|电视剧|剧集|连续剧|美剧|韩剧|日剧|英剧|国剧|国产剧|港剧|台剧|动漫|动画|番剧|国漫|日漫|纪录片|综艺|合集|全集|系列|全系列|正片|视频|影视|资源|收藏|下载|未分类|新建文件夹|高分电影|蓝光|原盘|国语|粤语|英语|双语|中字|外挂字幕|内嵌字幕|内封字幕|字幕|未删减|修复版|高码率|剧场版|真人版|quarkbox|media|movies?|tv\s*shows?|series|anime|videos?|downloads?|bdmv|stream|video_ts|extras?|bonus|specials?|sp|4k|2k|1080p|1020p|720p|hdr|sdr|uhd)$""",
+        """^(来自[：:]分享|我的网盘|全部文件|夸克全部文件|115\s*全部文件|115\s*根目录|夸克根目录|网盘根目录|我的资源|影视库|影视资源|电影合集|剧集合集|电视剧合集|动漫合集|综艺合集|纪录片合集|电影|电视剧|剧集|连续剧|美剧|韩剧|日剧|英剧|国剧|国产剧|港剧|台剧|动漫|动画|番剧|国漫|日漫|纪录片|记录片|综艺|合集|全集|系列|全系列|正片|视频|影视|资源|收藏|下载|未分类|新建文件夹|高分电影|蓝光|原盘|国语|粤语|英语|双语|中字|外挂字幕|内嵌字幕|内封字幕|字幕|未删减|修复版|高码率|剧场版|真人版|cctv(?:\s*-?\s*\d{1,2}|纪录|记录)?|央视(?:纪录|一套|九套)?|中央电视台|bbc(?:\s*earth)?|nhk|discovery|natgeo|国家地理|探索频道|hbo|netflix|quarkbox|media|movies?|tv\s*shows?|series|anime|videos?|downloads?|bdmv|stream|video_ts|extras?|bonus|specials?|sp|4k|2k|1080p|1020p|720p|hdr|sdr|uhd)$""",
         RegexOption.IGNORE_CASE
     )
     private val genericFileStemRegex = Regex(
-        """^(movie|video|film|main|feature|clip|media|play|stream|full|hd|uhd|bd|raw|正片|全集|主视频|视频|电影|完整版|未删减|高码率|蓝光|原盘|国语|粤语|英语|双语|中字)$""",
+        """^(movie|video|film|main|feature|clip|media|play|stream|full|hd|uhd|bd|raw|cctv(?:-?\d{1,2})?|bbc|nhk|hbo|netflix|discovery|natgeo|央视|中央电视台|国家地理|探索频道|正片|全集|主视频|视频|电影|完整版|未删减|高码率|蓝光|原盘|国语|粤语|英语|双语|中字)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val osIsoBlacklistRegex = Regex(
+        """(?<![a-z])(?:windows|win\s*(?:7|8|1[01])|ubuntu|debian|centos|fedora|archlinux|kali|manjaro|macos|office|winpe|wepe|firpe|msdn|ghost|vmware|esxi|proxmox|driver|setup|install|boot|recovery)(?![a-z])""",
+        RegexOption.IGNORE_CASE
+    )
+    private val discPathHintRegex = Regex(
+        """(movie|film|bluray|blu-ray|bdmv|remux|4k|2160p|1080p|uhd|hdr|dovi|电影|原盘|蓝光|影视)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val channelPrefixRegex = Regex(
+        """^(?:CCTV(?:[-\s]?\d{1,2}|纪录|记录)?|央视(?:纪录|一套|九套)?|中央电视台|BBC(?:\s*Earth)?|NHK|Discovery|National\s*Geographic|NatGeo|国家地理|探索频道|HBO|Netflix|Apple\s*TV\+?|B站|哔哩哔哩|腾讯视频|爱奇艺|优酷|芒果TV|纪录片|记录片)[\s._\-:：·]+""",
         RegexOption.IGNORE_CASE
     )
     private val movieCollectionDirRegex = Regex(
@@ -96,6 +108,17 @@ object MediaParser {
     }
 
     fun isVideo(name: String): Boolean = extOf(name) in videoExts
+
+    fun isPlayableDisc(name: String): Boolean = extOf(name) == "iso"
+
+    fun isVideoOrDisc(name: String): Boolean = isVideo(name) || isBlurayIso(name)
+
+    fun isBlurayIso(name: String, size: Long = 0L, path: String = ""): Boolean {
+        if (!isPlayableDisc(name)) return false
+        val target = path.ifBlank { name }
+        if (osIsoBlacklistRegex.containsMatchIn(target)) return false
+        return size == 0L || size >= 1_500_000_000L || discPathHintRegex.containsMatchIn(target)
+    }
 
     fun isSubtitle(name: String): Boolean = extOf(name) in subExts
 
@@ -141,7 +164,7 @@ object MediaParser {
             var stripped = editionTokenRegex.replace(v, " ")
             stripped = Regex("""[\s\p{P}\p{S}\d]+""").replace(stripped, "")
             if (stripped.length < 2 || genericDirRegex.matches(stripped)) continue
-            if (Regex("""^(?:压制|字幕组|官译|国英|国粤|中英|双语|简英|繁英|内嵌|内封|外挂|特效|弹幕|高码|修复|未删减|蓝光|原盘|杜比|无水印)""", RegexOption.IGNORE_CASE).containsMatchIn(v)) {
+            if (Regex("""^(?:压制|字幕组|官译|国英|国粤|中英|双语|简英|繁英|内嵌|内封|外挂|特效|弹幕|高码|修复|未删减|蓝光|原盘|杜比|无水印|限定|粉丝|自制|特供)""", RegexOption.IGNORE_CASE).containsMatchIn(v)) {
                 continue
             }
             if (hasCjk(v)) return v
@@ -155,7 +178,7 @@ object MediaParser {
         if (s.isEmpty()) return true
         if (genericDirRegex.matches(s) || seasonDirRegex.matches(s)) return true
         if (Regex("""^(?:[Ee][Pp]?0*\d{1,4}|[Ss]0*\d{1,2}[Ee][Pp]?0*\d{1,4}|0*\d{1,3}\s*[集话話])$""").matches(s)) return true
-        var stripped = Regex("""\[[^\]]*]|【[^】]*】|\([^)]*\)|（[^）]*）""").replace(s, " ")
+        var stripped = Regex("""\[[^\]]*]|【[^】]*】|「[^」]*」|『[^』]*』|\([^)]*\)|（[^）]*）""").replace(s, " ")
         stripped = editionTokenRegex.replace(stripped, " ")
         val keepDigits = Regex("""[\s\p{P}\p{S}]+""").replace(stripped, "")
         if (Regex("""^(?:19|20)\d{2}$""").matches(keepDigits) &&
@@ -193,6 +216,7 @@ object MediaParser {
             else -> ""
         }
         val source = when {
+            isPlayableDisc(name) || Regex("""\bbd-?iso\b""", RegexOption.IGNORE_CASE).containsMatchIn(name) -> "BD-ISO"
             Regex("""remux""", RegexOption.IGNORE_CASE).containsMatchIn(name) -> "REMUX"
             Regex("""(blu-?ray|bdrip|bdremux|\bbd\b)""", RegexOption.IGNORE_CASE).containsMatchIn(name) -> "BluRay"
             Regex("""(web-?dl|webrip)""", RegexOption.IGNORE_CASE).containsMatchIn(name) -> "WEB-DL"
@@ -244,9 +268,13 @@ object MediaParser {
             }
         }
 
-        // Step 2: Filter obvious non-cinema noise (extras/trailers/samples/personal clips/courses)
+        // Step 2: Filter obvious non-cinema noise (extras/trailers/samples/personal clips/courses/OS ISOs)
         val cleanVideos = ArrayList<QuarkFileEntry>(discCollapsed.size)
         for (vf in discCollapsed) {
+            if (isPlayableDisc(vf.name) && !isBlurayIso(vf.name, vf.size, vf.path)) {
+                filteredNoise++
+                continue
+            }
             if (vf.size in 1 until (5L * 1024L * 1024L)) {
                 filteredNoise++
                 continue
@@ -258,7 +286,7 @@ object MediaParser {
             cleanVideos.add(vf)
         }
 
-        // Step 3: Sibling Directory Cluster Intent Analysis (detect messy bare-numbered TV folders!)
+        // Step 3: Sibling Directory Cluster Intent Analysis (detect messy bare-numbered TV & documentary folders!)
         val byDir = cleanVideos.groupBy { parentDir(it.path).lowercase() }
         val tvClusterDirs = HashMap<String, Map<String, Int>>()
 
@@ -268,6 +296,26 @@ object MediaParser {
             val inferred = inferDirectoryEpisodeCluster(dirFiles, rawDir)
             if (inferred != null) {
                 tvClusterDirs[dirLower] = inferred
+            } else if (docPathHintRegex.containsMatchIn(rawDir) &&
+                !dirFiles.any { isPlayableDisc(it.name) } &&
+                !collectionBundleRegex.containsMatchIn(rawDir.substringAfterLast('/'))
+            ) {
+                val docYears = dirFiles.mapNotNull { parseYearFromSingle(baseNameOf(it.name)) }.distinct()
+                val sorted = dirFiles.sortedBy { it.name.lowercase() }
+                val cleanStems = sorted.map { normalizeKey(cleanTitleCandidate(baseNameOf(it.name))) }.filter { it.length >= 2 }
+                val docParent = rawDir.substringAfterLast('/')
+                val hasSpecificParent = docParent.isNotBlank() && !isTechnicalOrEditionOnly(docParent)
+                val shareCommonPrefix = cleanStems.size >= 2 && run {
+                    val first = cleanStems.first()
+                    val minPrefixLen = minOf(3, first.length)
+                    val p = first.substring(0, minPrefixLen)
+                    cleanStems.count { it.startsWith(p) } >= (cleanStems.size * 0.7)
+                }
+                if (docYears.size <= 1 && (hasSpecificParent || shareCommonPrefix)) {
+                    val docMap = HashMap<String, Int>(sorted.size)
+                    sorted.forEachIndexed { idx, f -> docMap[f.fid] = idx + 1 }
+                    tvClusterDirs[dirLower] = docMap
+                }
             }
         }
 
@@ -508,7 +556,10 @@ object MediaParser {
 
             // Support per-episode subtitle filenames (`01 漫长的秋天.mkv`, `02 响亮的名字.mkv`, ...) inside a specific show/season folder
             val parentLeaf = dirPath.substringAfterLast('/')
-            val hasSeasonOrTvHint = extractSeasonFromPath(dirPath) != null || tvPathHintRegex.containsMatchIn(dirPath)
+            val hasSeasonOrTvHint = extractSeasonFromPath(dirPath) != null ||
+                tvPathHintRegex.containsMatchIn(dirPath) ||
+                docPathHintRegex.containsMatchIn(dirPath) ||
+                varietyPathHintRegex.containsMatchIn(dirPath)
             val isSpecificShowDir = parentLeaf.isNotBlank() &&
                 !isTechnicalOrEditionOnly(parentLeaf) &&
                 !collectionBundleRegex.containsMatchIn(parentLeaf) &&
@@ -679,18 +730,49 @@ object MediaParser {
         val files: MutableList<MediaFile> = ArrayList()
     )
 
+    private fun parseChineseEpisodeNum(raw: String): Int? {
+        val t = raw.trim()
+        if (t.isEmpty()) return null
+        t.toIntOrNull()?.let { return if (it in 1..999) it else null }
+        val digits = mapOf('零' to 0, '一' to 1, '二' to 2, '两' to 2, '三' to 3, '四' to 4, '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9)
+        if (t == "十") return 10
+        if (t == "百") return 100
+        var total = 0
+        var cur = 0
+        var saw = false
+        for (ch in t) {
+            val d = digits[ch]
+            if (d != null) {
+                cur = d
+                saw = true
+            } else if (ch == '十') {
+                total += (if (cur == 0 && !saw) 1 else cur) * 10
+                cur = 0
+                saw = true
+            } else if (ch == '百') {
+                total += (if (cur == 0 && !saw) 1 else cur) * 100
+                cur = 0
+                saw = true
+            } else {
+                return null
+            }
+        }
+        val res = total + cur
+        return if (res in 1..999) res else null
+    }
+
     private fun parseExplicitSeasonEpisode(name: String, fullPath: String): Pair<Int, Int>? {
         Regex("""[Ss](\d{1,2})\s*[Ee][Pp]?(\d{1,4})""").find(name)?.let { m ->
             val s = m.groupValues[1].toIntOrNull() ?: 1
             val e = m.groupValues[2].toIntOrNull() ?: 1
             return s to e
         }
-        Regex("""第\s*(\d{1,3})\s*[集话話]""").find(name)?.let { m ->
-            val e = m.groupValues[1].toIntOrNull() ?: 1
+        Regex("""第\s*([一二三四五六七八九十百\d]{1,4})\s*[集话話期回篇]""").find(name)?.let { m ->
+            val e = parseChineseEpisodeNum(m.groupValues[1]) ?: return@let
             val s = extractSeasonFromPath(fullPath) ?: 1
             return s to e
         }
-        Regex("""(?:^|[\s._\-\[\(【（])0*(\d{1,3})\s*[集话話](?:$|[\s._\-\]\)】）])""").find(name)?.let { m ->
+        Regex("""(?:^|[\s._\-\[\(【（])0*(\d{1,3})\s*[集话話期](?:$|[\s._\-\]\)】）])""").find(name)?.let { m ->
             val e = m.groupValues[1].toIntOrNull() ?: 1
             val s = extractSeasonFromPath(fullPath) ?: 1
             return s to e
@@ -699,6 +781,15 @@ object MediaParser {
             val e = m.groupValues[1].toIntOrNull() ?: 1
             val s = extractSeasonFromPath(fullPath) ?: 1
             return s to e
+        }
+        if (docPathHintRegex.containsMatchIn(fullPath) || docPathHintRegex.containsMatchIn(name) || varietyPathHintRegex.containsMatchIn(fullPath)) {
+            Regex("""(?:\b(?:Part|Pt)\.?\s*0*(\d{1,2})\b|(?:^|[\s._\-\[\(【（])[Pp]0*(\d{1,2})(?:$|[\s._\-\]\)】）\u4e00-\u9fa5]))""", RegexOption.IGNORE_CASE)
+                .find(name)?.let { m ->
+                    val rawEp = m.groupValues[1].ifBlank { m.groupValues[2] }
+                    val e = rawEp.toIntOrNull() ?: return@let
+                    val s = extractSeasonFromPath(fullPath) ?: 1
+                    return s to e
+                }
         }
         return null
     }
@@ -782,14 +873,16 @@ object MediaParser {
         s = Regex("""[\(（][^\)）]*(3840|1920|2160|1080|1020|720|4k|hdr|sdr|bluray|bdrip|\bbd\b|web|x\.?265|x\.?264|hevc|flac|aac|atmos|truehd|国语|中字|字幕|限定|加长|未删减|已更新|修复|弹幕)[^\)）]*[\)）]""", RegexOption.IGNORE_CASE).replace(s, " ")
         s = Regex("""[\(（]\s*(19[4-9]\d|20[0-3]\d)(?:-\d{1,2})?\s*[\)）].*$""").replace(s, "")
         s = Regex("""[Ss]\d{1,2}\s*[Ee][Pp]?\d{1,4}.*$""").replace(s, "")
-        s = Regex("""第\s*\d{1,3}\s*[集话話].*$""").replace(s, "")
-        s = Regex("""(?:^|[\s._\-])0*\d{1,3}\s*[集话話](?:$|[\s._\-].*$)""").replace(s, "")
+        s = Regex("""第\s*[一二三四五六七八九十百\d]{1,4}\s*[集话話期回篇].*$""").replace(s, "")
+        s = Regex("""(?:^|[\s._\-])0*\d{1,3}\s*[集话話期](?:$|[\s._\-].*$)""").replace(s, "")
         s = Regex("""(?:^|[\s._\-])[Ee][Pp]?0*\d{1,4}(?:$|[\s._\-\u4e00-\u9fa5].*$)""").replace(s, "")
         s = Regex("""(?<=\S)\s*(?<!\d)(19[4-9]\d|20[0-3]\d)(?!\d).*$""").replace(s, "")
         s = stripTechnicalTags(s)
         s = Regex("""[._]+""").replace(s, " ")
         s = collapseSpacedCjk(s)
-        return Regex("""\s{2,}""").replace(s, " ").trim(' ', '-', '_', '.', '：', ':', '(', '（')
+        s = Regex("""\s{2,}""").replace(s, " ").trim(' ', '-', '_', '.', '：', ':', '(', '（')
+        val withoutChannel = channelPrefixRegex.replace(s, "").trim(' ', '-', '_', '.', '：', ':', '(', '（')
+        return if (withoutChannel.length >= 2) withoutChannel else s
     }
 
     private fun cleanFolderCandidate(folderName: String, isTv: Boolean): String {
@@ -807,7 +900,9 @@ object MediaParser {
         }
         s = Regex("""[._]+""").replace(s, " ")
         s = collapseSpacedCjk(s)
-        val cleaned = Regex("""\s{2,}""").replace(s, " ").trim(' ', '-', '_', '.', '：', ':', '(', '（')
+        var cleaned = Regex("""\s{2,}""").replace(s, " ").trim(' ', '-', '_', '.', '：', ':', '(', '（')
+        val withoutCh = channelPrefixRegex.replace(cleaned, "").trim(' ', '-', '_', '.', '：', ':', '(', '（')
+        if (withoutCh.length >= 2) cleaned = withoutCh
         if (cleaned.length < 2 || isTechnicalOrEditionOnly(cleaned)) {
             val fromBracket = extractTitleFromBrackets(rawTrim)
             if (fromBracket.length >= 2) {
@@ -864,12 +959,55 @@ object MediaParser {
         }
 
         return items.map { item ->
+            val videoDirs = HashSet<String>()
+            val parentDirs = HashSet<String>()
             val dirs = HashSet<String>()
             for (f in item.files) {
                 val d = parentDir(f.path).lowercase()
+                videoDirs.add(d)
                 dirs.add(d)
-                if (d != "/") dirs.add(parentDir(d))
+                val prefix = if (d == "/") "" else d
+                dirs.add("$prefix/sub")
+                dirs.add("$prefix/subs")
+                dirs.add("$prefix/subtitles")
+                dirs.add("$prefix/subtitle")
+                dirs.add("$prefix/字幕")
+                if (d != "/") {
+                    val parent = parentDir(d)
+                    dirs.add(parent)
+                    if (parent != "/") parentDirs.add(parent)
+                    val pPrefix = if (parent == "/") "" else parent
+                    dirs.add("$pPrefix/sub")
+                    dirs.add("$pPrefix/subs")
+                    dirs.add("$pPrefix/subtitles")
+                    dirs.add("$pPrefix/subtitle")
+                    dirs.add("$pPrefix/字幕")
+                }
             }
+            val subFolderRe = Regex("""(sub|字幕|外挂|特效|简繁|双语|srt|ass|sup|idx|vtt)""", RegexOption.IGNORE_CASE)
+            val extraSubDirs = ArrayList<String>()
+            for (dirKey in byDir.keys) {
+                if (dirKey in dirs) continue
+                var matchedDir = videoDirs.any { vd -> vd != "/" && dirKey.startsWith("${vd.trimEnd('/')}/") }
+                if (!matchedDir) {
+                    matchedDir = parentDirs.any { pd ->
+                        val pBase = "${pd.trimEnd('/')}/"
+                        if (dirKey.startsWith(pBase)) {
+                            val rel = dirKey.substring(pBase.length)
+                            val firstSeg = rel.substringBefore('/')
+                            subFolderRe.containsMatchIn(firstSeg)
+                        } else false
+                    }
+                }
+                if (!matchedDir) {
+                    val pDir = parentDir(dirKey)
+                    val leaf = dirKey.substringAfterLast('/')
+                    if (pDir in dirs && subFolderRe.containsMatchIn(leaf)) matchedDir = true
+                }
+                if (matchedDir) extraSubDirs.add(dirKey)
+            }
+            dirs.addAll(extraSubDirs)
+
             val cands = ArrayList<Pair<QuarkFileEntry, Int>>()
             val seen = HashSet<String>()
             for (d in dirs) {
@@ -881,11 +1019,13 @@ object MediaParser {
                 }
             }
             if (cands.isEmpty()) return@map item
-            cands.sortByDescending { it.second }
-            val tracks = cands.take(10).mapIndexed { i, (s, _) ->
+            cands.sortWith(compareByDescending<Pair<QuarkFileEntry, Int>> { it.second }.thenBy { it.first.name.lowercase() })
+            val limit = maxOf(2000, item.files.size * 16)
+            val tracks = cands.take(limit).mapIndexed { i, (s, _) ->
                 SubtitleTrack(
                     fid = s.fid,
                     name = s.name,
+                    path = s.path,
                     ext = extOf(s.name).ifBlank { "srt" },
                     isDefault = i == 0,
                     provider = s.provider.ifBlank { "quark" },
@@ -897,5 +1037,450 @@ object MediaParser {
                 defaultSubtitle = tracks.first().fid
             )
         }
+    }
+
+    private val subLangSuffixRe = Regex(
+        """(?:[.\-_ ](?:zh(?:-cn|-tw|-hans|-hant)?|chs|cht|sc|tc|cn|gb|big5|chi|zho|cmn|en|eng|jp|jpn|kor|bilingual|dual|default|forced|sdh|简体|繁体|简中|繁中|双语|中英|简英|繁英|中文|特效))+$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val subSeasonEpRe = Regex("""(?:^|[^a-zA-Z0-9])S0?(\d{1,2})[\s._\-x]*E[Pp]?0?(\d{1,3})(?!\d)""", RegexOption.IGNORE_CASE)
+    private val subNxNRe = Regex("""(?:^|[^a-zA-Z0-9])(\d{1,2})[xX]0?(\d{1,3})(?!\d)""")
+    private val subSeasonOnlyRe = Regex("""(?:(?:^|[^a-zA-Z0-9])(?:S|Season[\s._\-]*)0?(\d{1,2})(?=$|[^a-zA-Z0-9])|第\s*([一二三四五六七八九十\d]{1,2})\s*季)""", RegexOption.IGNORE_CASE)
+    private val subEpOnlyRe = Regex("""(?:(?:^|[^a-zA-Z0-9])E[Pp]?0?(\d{1,3})(?!\d)|第\s*([零〇一二三四五六七八九十百\d]{1,4})\s*[集话話期回])""", RegexOption.IGNORE_CASE)
+    private val subBracketEpRe = Regex("""[\[\(【]\s*0?(\d{1,3})(?:v\d)?\s*[\]\)】]""", RegexOption.IGNORE_CASE)
+    private val subTrailingEpRe = Regex("""(?:^|[\s._\-])0?(\d{1,3})(?:v\d)?$""", RegexOption.IGNORE_CASE)
+
+    private fun parseCnOrNumInt(raw: String, maxVal: Int): Int? {
+        val t = raw.trim()
+        if (t.isEmpty()) return null
+        t.toIntOrNull()?.let { return if (it in 1..maxVal) it else null }
+        val digits = mapOf('零' to 0, '〇' to 0, '一' to 1, '二' to 2, '两' to 2, '三' to 3, '四' to 4, '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9)
+        var total = 0
+        var cur = 0
+        for (ch in t) {
+            when {
+                ch == '十' -> { total += (if (cur > 0) cur else 1) * 10; cur = 0 }
+                ch == '百' -> { total += (if (cur > 0) cur else 1) * 100; cur = 0 }
+                digits.containsKey(ch) -> cur = digits.getValue(ch)
+                else -> return null
+            }
+        }
+        total += cur
+        return if (total in 1..maxVal) total else null
+    }
+
+    private fun extractSubSeasonEpisode(sub: SubtitleTrack): Pair<Int?, Int?> {
+        val stem = sub.name.substringBeforeLast('.')
+        val cleanStem = subLangSuffixRe.replace(stem, "").trim()
+        var season: Int? = null
+        var ep: Int? = null
+        val m = subSeasonEpRe.find(stem) ?: subNxNRe.find(stem)
+        if (m != null) {
+            season = m.groupValues[1].toIntOrNull()
+            ep = m.groupValues[2].toIntOrNull()
+        } else {
+            subSeasonOnlyRe.find(stem)?.let { ms ->
+                val v = ms.groupValues[1].ifBlank { ms.groupValues[2] }
+                season = parseCnOrNumInt(v, 40)
+            }
+            subEpOnlyRe.find(stem)?.let { me ->
+                val v = me.groupValues[1].ifBlank { me.groupValues[2] }
+                ep = parseCnOrNumInt(v, 1999)
+            }
+        }
+        if (sub.path.isNotBlank()) {
+            val dir = parentDir(sub.path)
+            if (season == null) {
+                subSeasonOnlyRe.find(dir)?.let { ms ->
+                    val v = ms.groupValues[1].ifBlank { ms.groupValues[2] }
+                    season = parseCnOrNumInt(v, 40)
+                }
+            }
+            if (ep == null) {
+                val leafDir = dir.substringAfterLast('/')
+                val md = subSeasonEpRe.find(leafDir) ?: subNxNRe.find(leafDir)
+                if (md != null) {
+                    if (season == null) season = md.groupValues[1].toIntOrNull()
+                    ep = md.groupValues[2].toIntOrNull()
+                } else {
+                    subEpOnlyRe.find(leafDir)?.let { med ->
+                        val v = med.groupValues[1].ifBlank { med.groupValues[2] }
+                        ep = parseCnOrNumInt(v, 1999)
+                    }
+                }
+            }
+        }
+        if (ep == null) {
+            val matches = subBracketEpRe.findAll(cleanStem).toList()
+            for (bm in matches.asReversed()) {
+                val n = bm.groupValues[1].toIntOrNull() ?: continue
+                if (n in 1..999 && n !in setOf(264, 265, 480, 576, 720)) {
+                    ep = n
+                    break
+                }
+            }
+        }
+        if (ep == null) {
+            subTrailingEpRe.find(cleanStem)?.let { tm ->
+                val n = tm.groupValues[1].toIntOrNull()
+                if (n != null && n in 1..999 && n !in setOf(264, 265, 480, 576, 720)) {
+                    ep = n
+                }
+            }
+        }
+        return season to ep
+    }
+
+    fun scoreSubtitleForFile(sub: SubtitleTrack, file: MediaFile?, isTv: Boolean): Int {
+        val sLow = sub.name.lowercase()
+        val sStem = sub.name.substringBeforeLast('.').lowercase()
+        val sCleanStem = subLangSuffixRe.replace(sStem, "").trim()
+
+        var langBonus = 0
+        if (sLow.contains("双语") || sLow.contains("中英") || sLow.contains("简英") || sLow.contains("chs&eng") || sLow.contains("chs.eng")) {
+            langBonus += 40
+        } else if (sLow.contains("简体") || sLow.contains("chs") || sLow.contains(".sc.") || sLow.contains("中文") || sLow.contains("zh")) {
+            langBonus += 25
+        }
+        if (sLow.endsWith(".ass") || sLow.endsWith(".ssa")) langBonus += 10
+        else if (sLow.endsWith(".srt") || sLow.endsWith(".vtt")) langBonus += 5
+        if (file == null) return langBonus
+
+        var score = langBonus
+        val vStem = file.name.substringBeforeLast('.').lowercase()
+
+        var exactStemMatch = false
+        if (vStem.length >= 4 && (sCleanStem == vStem || sStem == vStem || sStem.startsWith("$vStem.") || sStem.startsWith("${vStem}_") || sStem.startsWith("$vStem-"))) {
+            score += 1200
+            exactStemMatch = true
+        } else if (vStem.length >= 10 && sCleanStem.length >= 10 && (sCleanStem.startsWith(vStem) || vStem.startsWith(sCleanStem))) {
+            score += 850
+            exactStemMatch = true
+        }
+
+        if (sub.path.isNotBlank() && file.path.isNotBlank()) {
+            val vDir = parentDir(file.path)
+            val sDir = parentDir(sub.path)
+            if (vDir.equals(sDir, ignoreCase = true)) {
+                score += 140
+            } else if (sDir.startsWith("${vDir.trimEnd('/')}/", ignoreCase = true)) {
+                score += 110
+            }
+        }
+
+        if (isTv && file.episode != null) {
+            val (subSeason, subEp) = extractSubSeasonEpisode(sub)
+            val targetSeason = file.season ?: 1
+            val targetEp = file.episode
+
+            if (subSeason != null && subSeason != targetSeason) {
+                score -= 10000
+            } else if (subSeason != null && subSeason == targetSeason) {
+                score += 320
+            }
+
+            if (subEp != null) {
+                if (subEp == targetEp) score += 520 else score -= 10000
+            } else if (!exactStemMatch) {
+                score -= 400
+            }
+        }
+        return score
+    }
+
+    fun pickBestSubtitleForFile(subs: List<SubtitleTrack>, file: MediaFile?, isTv: Boolean): SubtitleTrack? {
+        if (subs.isEmpty()) return null
+        var best: SubtitleTrack? = null
+        var bestScore = Int.MIN_VALUE
+        for (s in subs) {
+            val sc = scoreSubtitleForFile(s, file, isTv)
+            if (sc > bestScore) {
+                bestScore = sc
+                best = s
+            }
+        }
+        if (isTv && file?.episode != null) {
+            return if (bestScore >= 450) best else null
+        }
+        if (best != null && bestScore > 0) return best
+        return subs.firstOrNull { it.isDefault } ?: subs.first()
+    }
+
+    fun sortSubtitlesForFile(subs: List<SubtitleTrack>, file: MediaFile?, isTv: Boolean): List<SubtitleTrack> {
+        return subs.sortedWith(
+            compareByDescending<SubtitleTrack> { scoreSubtitleForFile(it, file, isTv) }
+                .thenBy { it.name.lowercase() }
+        )
+    }
+
+    /* ==================== Movie Series / Franchise Collection Grouping ==================== */
+
+    private val genericCollectionStopStems = setOf(
+        "我的", "我们", "一个", "世界", "中国", "大话", "最后的", "关于", "爱在", "重返", "再见", "你好", "寻找", "逃离", "走进", "回到",
+        "超越", "少年", "爱情", "死亡", "生命", "时间", "人间", "秘密", "黑色", "白色", "红色", "蓝色", "金色", "暗黑", "电影", "合集",
+        "系列", "全集", "精选", "经典", "高分", "奥斯卡", "豆瓣", "欧美", "华语", "日韩", "科幻", "动作", "喜剧", "恐怖", "悬疑", "动画",
+        "the", "movie", "movies", "film", "films", "collection", "series", "trilogy", "saga", "boxset"
+    )
+
+    private val folderSeriesHintRe = Regex(
+        """(系列|合集|全集|三部曲|四部曲|五部曲|六部曲|七部曲|八部曲|宇宙|Collection|Trilogy|Saga|Series|Franchise|Anthology|Boxset)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val genericCategoryFolderRe = Regex(
+        """^(?:电影|影片|剧集|电视剧|动漫|动画|动画电影|科幻|科幻电影|动作|动作电影|喜剧|恐怖|悬疑|纪录片|华语|华语电影|欧美|欧美电影|日韩|日韩电影|高分|高分电影|经典|经典电影|奥斯卡|豆瓣.*|top\s*\d+|4k.*|1080p.*|蓝光.*|原盘.*|remux.*|电影合集|电影系列|影视|影视库|影视合集|资源|收藏|精选|未分类|夸克全部文件|115\s*全部文件|全部文件|我的网盘|来自[:：].*|movies?|films?|videos?|downloads?|share|collections?|series)$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val trailingBracketNoteRe = Regex("""\s*(?:\([^)]*\)|（[^）]*）|\[[^\]]*\]|【[^】]*】)\s*$""")
+
+    private val sequelSuffixRe = Regex(
+        """(?:\s*(?:第[一二三四五六七八九十\d]{1,2}[部集章回]|Part\s*(?:\d{1,2}|[IVX]{1,4})|Chapter\s*(?:\d{1,2}|[IVX]{1,4})|Episode\s*(?:\d{1,2}|[IVX]{1,4})|Vol\.?\s*\d{1,2}|前篇|后篇|中篇|终章|最终章|终结篇|上集|下集|上部|下部|外传|前传|续集|番外篇?)|\s+[IVX]{1,4}|\s+(?:19|20)\d{2}|(?<=[\u4e00-\u9fa5])(?:19|20)\d{2}|\s*\d{1,2})\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val chapterArcSuffixRe = Regex(
+        """(?:\s*(?:新剧场版|剧场版|电影版|完结篇|特别篇|番外篇|外传|前篇|后篇|上篇|下篇|终章|最终章|重制版|重启版|前传|OVA|SP))+$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val spaceSubtitleChapterStartRe = Regex(
+        """^(?:新剧场版|剧场版|电影版|完结篇|特别篇|番外篇|外传|前篇|后篇|上篇|下篇|终章|最终章|重制版|重启版|前传|特别行动|圣诞特别篇|第[一二三四五六七八九十\d]+[部季章回篇]|\d+(?:\b|[^年])|[IVX]+\b|Part\b|Vol\b|Chapter\b|OVA\b|SP\b)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val moviePartSplitRe = Regex("""[:：]""")
+    private val cjkFranchiseJoinRe = Regex("""^([\u4e00-\u9fa5·]{2,14})[与之]""")
+
+    private fun stripSequelAndChapter(s: String): String {
+        var cur = s.trim()
+        for (i in 0 until 3) {
+            var next = sequelSuffixRe.replace(cur, "").trim()
+            next = chapterArcSuffixRe.replace(next, "").trim()
+            if (next == cur || !isValidSeriesStem(next)) break
+            cur = next
+        }
+        return cur
+    }
+
+    private fun cleanSeriesFolderName(folder: String): String {
+        var s = folder.trim()
+        s = s.replace(Regex("""\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）"""), " ")
+        s = s.replace(
+            Regex("""(?:4K|2160P|1080P|720P|HDR\d*|DV|杜比视界|蓝光|原盘|Remux|高码率|国英双语|国粤双语|中英双字|特效字幕|未删减版?|收藏版|全\d+部|\d{4}\s*[-–~至]\s*\d{4})""", RegexOption.IGNORE_CASE),
+            " "
+        )
+        return s.replace(Regex("""[\s._\-]+"""), " ").trim()
+    }
+
+    private fun isValidSeriesStem(stem: String): Boolean {
+        val trimmed = stem.trim()
+        if (trimmed.isEmpty()) return false
+        val norm = normalizeKey(trimmed)
+        if (norm.isEmpty()) return false
+        if (trimmed.lowercase() in genericCollectionStopStems || norm in genericCollectionStopStems) return false
+        if (hasCjk(trimmed)) {
+            val cjkCount = trimmed.count { it in '\u4E00'..'\u9FFF' }
+            return cjkCount >= 2
+        }
+        return norm.length >= 4 && !norm.all { it.isDigit() }
+    }
+
+    private fun extractExplicitFolderSeriesName(movie: MediaItem): String {
+        val rawPath = movie.sourcePath.ifBlank { movie.files.firstOrNull()?.path.orEmpty() }
+        if (rawPath.isBlank()) return ""
+        val segs = rawPath.replace('\\', '/').split('/').filter { it.isNotBlank() }
+        var end = segs.size
+        if (end > 0 && isVideoOrDisc(segs[end - 1])) end--
+        for (i in (end - 1) downTo maxOf(0, end - 3)) {
+            val seg = segs[i].trim()
+            if (seg.isEmpty() || genericCategoryFolderRe.matches(seg) || isTechnicalOrEditionOnly(seg)) continue
+            if (folderSeriesHintRe.containsMatchIn(seg)) {
+                val cleaned = cleanSeriesFolderName(seg)
+                val baseCheck = folderSeriesHintRe.replace(cleaned, "").trim()
+                if (isValidSeriesStem(baseCheck)) return cleaned
+            }
+        }
+        return ""
+    }
+
+    private fun extractTitleSeriesStem(movie: MediaItem): String {
+        var cur = movie.title.trim()
+        if (cur.isEmpty()) return ""
+        repeat(2) {
+            val stripped = trailingBracketNoteRe.replace(cur, "").trim()
+            if (stripped.length >= 2) cur = stripped
+        }
+        moviePartSplitRe.find(cur)?.let { m ->
+            if (m.range.first >= 2) {
+                val beforeColon = cur.substring(0, m.range.first).trim()
+                val afterStrip = stripSequelAndChapter(beforeColon)
+                if (isValidSeriesStem(afterStrip)) return afterStrip
+                if (isValidSeriesStem(beforeColon)) return beforeColon
+            }
+        }
+        val noSeq = stripSequelAndChapter(cur)
+        if (noSeq != cur && isValidSeriesStem(noSeq)) return noSeq
+
+        if (hasCjk(cur)) {
+            Regex("""\s+""").find(cur)?.let { ws ->
+                if (ws.range.first >= 2) {
+                    val head = stripSequelAndChapter(cur.substring(0, ws.range.first).trim())
+                    val rest = cur.substring(ws.range.last + 1).trim()
+                    val cjkCount = head.count { it in '\u4E00'..'\u9FFF' }
+                    if (isValidSeriesStem(head) && (cjkCount >= 3 || (cjkCount >= 2 && spaceSubtitleChapterStartRe.containsMatchIn(rest)))) {
+                        return head
+                    }
+                }
+            }
+        }
+
+        cjkFranchiseJoinRe.find(cur)?.let { jm ->
+            val prefix = jm.groupValues[1].trim()
+            if (isValidSeriesStem(prefix)) return prefix
+        }
+        return if (isValidSeriesStem(cur)) cur else ""
+    }
+
+    fun buildLibraryDisplayEntries(
+        filtered: List<MediaItem>,
+        groupMovieCollections: Boolean
+    ): List<LibraryDisplayEntry> {
+        if (filtered.isEmpty()) return emptyList()
+        if (!groupMovieCollections) return filtered.map { LibraryDisplayEntry(item = it) }
+
+        val metaColGroups = LinkedHashMap<String, MutableList<MediaItem>>()
+        val metaColLabels = HashMap<String, String>()
+        val folderGroups = LinkedHashMap<String, MutableList<MediaItem>>()
+        val folderLabels = HashMap<String, String>()
+        val stemGroups = LinkedHashMap<String, MutableList<MediaItem>>()
+        val stemLabels = HashMap<String, String>()
+
+        val itemMetaColKey = HashMap<String, String>()
+        val itemFolderKey = HashMap<String, String>()
+        val itemStemKey = HashMap<String, String>()
+
+        for (it in filtered) {
+            if (it.isTv) continue
+            val rawMetaCol = it.meta?.collectionName?.trim().orEmpty()
+            if (rawMetaCol.isNotBlank()) {
+                val cleanedCol = cleanSeriesFolderName(rawMetaCol)
+                val baseCol = folderSeriesHintRe.replace(cleanedCol, "").trim().ifBlank { cleanedCol }
+                val mk = normalizeKey(baseCol)
+                if (mk.isNotBlank()) {
+                    itemMetaColKey[it.id] = mk
+                    metaColGroups.getOrPut(mk) { ArrayList() }.add(it)
+                    val lbl = if (folderSeriesHintRe.containsMatchIn(cleanedCol)) cleanedCol else "$baseCol 系列"
+                    metaColLabels.putIfAbsent(mk, lbl)
+                }
+            }
+            val fName = extractExplicitFolderSeriesName(it)
+            if (fName.isNotBlank()) {
+                val fBase = folderSeriesHintRe.replace(fName, "").trim()
+                val fk = normalizeKey(fBase.ifBlank { fName })
+                if (fk.isNotBlank()) {
+                    itemFolderKey[it.id] = fk
+                    folderGroups.getOrPut(fk) { ArrayList() }.add(it)
+                    folderLabels.putIfAbsent(fk, fName)
+                }
+            }
+            val stem = extractTitleSeriesStem(it)
+            if (stem.isNotBlank()) {
+                val sk = normalizeKey(stem)
+                if (sk.isNotBlank()) {
+                    itemStemKey[it.id] = sk
+                    stemGroups.getOrPut(sk) { ArrayList() }.add(it)
+                    val prev = stemLabels[sk]
+                    if (prev == null || stem.length < prev.length) stemLabels[sk] = stem
+                }
+            }
+        }
+
+        val collectionsByKey = LinkedHashMap<String, MutableList<MediaItem>>()
+        val collectionTitle = HashMap<String, String>()
+        val itemToColKey = HashMap<String, String>()
+
+        for (it in filtered) {
+            if (it.isTv) continue
+            val mk = itemMetaColKey[it.id]
+            val fk = itemFolderKey[it.id]
+            val sk = itemStemKey[it.id]
+            val chosen: Pair<String, String>? = when {
+                mk != null && (metaColGroups[mk]?.size ?: 0) >= 2 -> "col:$mk" to (metaColLabels[mk] ?: mk)
+                fk != null && (folderGroups[fk]?.size ?: 0) >= 2 -> "col:$fk" to (folderLabels[fk] ?: fk)
+                sk != null && (metaColGroups[sk]?.size ?: 0) >= 2 -> "col:$sk" to (metaColLabels[sk] ?: sk)
+                sk != null && (stemGroups[sk]?.size ?: 0) >= 2 -> {
+                    if ((folderGroups[sk]?.size ?: 0) >= 2) {
+                        "col:$sk" to (folderLabels[sk] ?: sk)
+                    } else {
+                        val lbl = stemLabels[sk] ?: sk
+                        "col:$sk" to if (folderSeriesHintRe.containsMatchIn(lbl)) lbl else "$lbl 系列"
+                    }
+                }
+                else -> null
+            }
+            if (chosen != null) {
+                collectionsByKey.getOrPut(chosen.first) { ArrayList() }.add(it)
+                collectionTitle.putIfAbsent(chosen.first, chosen.second)
+                itemToColKey[it.id] = chosen.first
+            }
+        }
+
+        // Prefix Absorption Pass: merge remaining ungrouped movies matching an existing 2+ movie collection stem
+        val activeCols = collectionsByKey.entries
+            .filter { it.value.size >= 2 }
+            .mapNotNull { entry ->
+                val rawTitle = collectionTitle[entry.key] ?: ""
+                val baseStem = folderSeriesHintRe.replace(rawTitle, "").trim()
+                if (isValidSeriesStem(baseStem)) baseStem to entry.key else null
+            }
+            .sortedByDescending { it.first.length }
+
+        if (activeCols.isNotEmpty()) {
+            val chapterStartPrefixRe = Regex("""^(?:新?剧场版|电影版|完结篇|特别篇|番外篇|外传|前篇|后篇|上篇|下篇|终章|最终章|前传)""")
+            for (it in filtered) {
+                if (it.isTv || it.id in itemToColKey) continue
+                val title = it.title.trim()
+                for ((stem, colKey) in activeCols) {
+                    if (title.length <= stem.length) continue
+                    if (!title.startsWith(stem, ignoreCase = true)) continue
+                    val rem = title.substring(stem.length)
+                    val c0 = rem[0]
+                    val boundaryOk = c0.isWhitespace() || c0 == ':' || c0 == '：' || c0 == '·' || c0 == '-' || c0 == '_' ||
+                        c0.isDigit() || c0 == '之' || c0 == '与' || chapterStartPrefixRe.containsMatchIn(rem)
+                    if (boundaryOk) {
+                        collectionsByKey[colKey]?.add(it)
+                        itemToColKey[it.id] = colKey
+                        break
+                    }
+                }
+            }
+        }
+
+        val finalCollections = HashMap<String, MovieCollection>()
+        for ((key, list) in collectionsByKey) {
+            if (list.size < 2) continue
+            val sorted = list.sortedWith(
+                compareBy<MediaItem> { it.year ?: it.meta?.year ?: 9999 }.thenBy { it.title.lowercase() }
+            )
+            finalCollections[key] = MovieCollection(
+                id = key,
+                title = collectionTitle[key] ?: "系列合集",
+                items = sorted
+            )
+        }
+
+        val emitted = HashSet<String>()
+        val out = ArrayList<LibraryDisplayEntry>(filtered.size)
+        for (it in filtered) {
+            val ck = itemToColKey[it.id]
+            val col = if (ck != null) finalCollections[ck] else null
+            if (col != null) {
+                if (emitted.add(col.id)) out.add(LibraryDisplayEntry(collection = col))
+            } else {
+                out.add(LibraryDisplayEntry(item = it))
+            }
+        }
+        return out
     }
 }

@@ -27,6 +27,7 @@ namespace QuarkBoxNative
         public string AssetUrl = "";
         public long AssetSize;
         public string Sha256Url = "";
+        public string Source = "";
         public bool HasUpdate;
     }
 
@@ -40,67 +41,284 @@ namespace QuarkBoxNative
 
     public static class UpdateService
     {
-        public const string CurrentVersion = "2.0.0";
+        public const string CurrentVersion = "2.1.0";
         public const string RepoOwner = "hongyanmo";
         public const string RepoName = "QuarkBox";
         public const string RepoUrl = "https://github.com/hongyanmo/QuarkBox";
         private const string LatestApiUrl = "https://api.github.com/repos/hongyanmo/QuarkBox/releases/latest";
-        private const string ListApiUrl = "https://api.github.com/repos/hongyanmo/QuarkBox/releases?per_page=1";
+        private const string ListApiUrl = "https://api.github.com/repos/hongyanmo/QuarkBox/releases?per_page=10";
+        private const string WebLatestUrl = "https://github.com/hongyanmo/QuarkBox/releases/latest";
+        private const string CdnPrimaryUrl = "https://cdn.jsdelivr.net/gh/hongyanmo/QuarkBox@main/release-manifest.json";
+        private const string CdnMirrorUrl = "https://fastly.jsdelivr.net/gh/hongyanmo/QuarkBox@main/release-manifest.json";
 
-        private static readonly Regex SemverRegex = new Regex(@"v?(\d+\.\d+(?:\.\d+)?)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SemverRegex = new Regex(@"(?:^|[^a-zA-Z0-9])v?(\d+\.\d+(?:\.\d+)?)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex HtmlAssetHrefRegex = new Regex("href=\"(/hongyanmo/QuarkBox/releases/download/[^\"]+)\"", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-        private static HttpClient CreateClient(int timeoutSeconds)
+        private static HttpClient CreateClient(int timeoutSeconds, bool githubApi = false)
+        {
+            return CreateClient(timeoutSeconds, githubApi, true);
+        }
+
+        private static HttpClient CreateClient(int timeoutSeconds, bool githubApi, bool allowAutoRedirect)
         {
             var handler = new HttpClientHandler
             {
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
                 UseProxy = true,
-                AllowAutoRedirect = true
+                AllowAutoRedirect = allowAutoRedirect
             };
             var client = new HttpClient(handler);
             client.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
             client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "QuarkBox-Windows/" + CurrentVersion);
-            client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/vnd.github+json");
-            client.DefaultRequestHeaders.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
+            client.DefaultRequestHeaders.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue
+            {
+                NoCache = true,
+                NoStore = true,
+                MustRevalidate = true
+            };
+            client.DefaultRequestHeaders.TryAddWithoutValidation("Pragma", "no-cache");
+            if (githubApi)
+            {
+                client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/vnd.github+json");
+                client.DefaultRequestHeaders.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
+            }
             return client;
         }
 
         public static async Task<UpdateInfo> CheckForUpdateAsync(CancellationToken ct = default(CancellationToken))
         {
-            using (var client = CreateClient(18))
+            var stageErrors = new List<string>();
+
+            // Stage 1 (Primary): GitHub Web redirect + expanded_assets HTML (zero REST API rate limit, immune to 403)
+            try
             {
-                string json = null;
-                using (var resp = await client.GetAsync(LatestApiUrl, ct))
+                var webInfo = await CheckViaGitHubWebAsync(ct);
+                if (webInfo != null) return webInfo;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { stageErrors.Add("web:" + ex.Message); }
+
+            // Stage 2: Mainland-friendly CDN manifest fallback
+            try
+            {
+                var cdnInfo = await CheckViaCdnManifestAsync(ct);
+                if (cdnInfo != null) return cdnInfo;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { stageErrors.Add("cdn:" + ex.Message); }
+
+            // Stage 3 (Last resort): GitHub Releases List/Latest API
+            try
+            {
+                var apiInfo = await CheckViaGitHubApiAsync(ct);
+                if (apiInfo != null) return apiInfo;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { stageErrors.Add("api:" + ex.Message); }
+
+            bool rateLimited = false;
+            for (int i = 0; i < stageErrors.Count; i++)
+            {
+                if (stageErrors[i].IndexOf("403", StringComparison.Ordinal) >= 0) { rateLimited = true; break; }
+            }
+            if (rateLimited)
+                throw new Exception("暂时无法连接更新服务器（网络受限或 GitHub 接口限流），请稍后重试或前往发布页手动检查");
+            throw new Exception("暂时无法连接更新服务器，请检查网络或代理后重试");
+        }
+
+        private static async Task<UpdateInfo> CheckViaGitHubApiAsync(CancellationToken ct)
+        {
+            using (var client = CreateClient(15, true))
+            {
+                var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                using (var listResp = await client.GetAsync(ListApiUrl, ct))
                 {
-                    if (resp.IsSuccessStatusCode)
+                    if (listResp.IsSuccessStatusCode)
                     {
-                        json = await resp.Content.ReadAsStringAsync();
-                    }
-                    else if ((int)resp.StatusCode == 404)
-                    {
-                        using (var listResp = await client.GetAsync(ListApiUrl, ct))
+                        string arrJson = await listResp.Content.ReadAsStringAsync();
+                        var arr = ser.DeserializeObject(arrJson) as object[];
+                        var picked = ParseReleasesArray(arr);
+                        if (picked != null)
                         {
-                            if (!listResp.IsSuccessStatusCode)
-                                throw new Exception("GitHub 接口返回状态码 " + (int)listResp.StatusCode);
-                            string arrJson = await listResp.Content.ReadAsStringAsync();
-                            var serList = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-                            var arr = serList.DeserializeObject(arrJson) as object[];
-                            if (arr == null || arr.Length == 0)
-                                throw new Exception("仓库暂未发布任何 Release 版本");
-                            return ParseReleaseDict(arr[0] as Dictionary<string, object>);
+                            picked.Source = "github-api";
+                            return picked;
                         }
                     }
-                    else
+                    else if ((int)listResp.StatusCode != 404)
                     {
-                        throw new Exception("GitHub 接口返回状态码 " + (int)resp.StatusCode);
+                        throw new Exception("GitHub 接口返回状态码 " + (int)listResp.StatusCode);
                     }
                 }
 
-                var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-                var dict = ser.DeserializeObject(json) as Dictionary<string, object>;
-                if (dict == null) throw new Exception("无法解析 GitHub Release 响应");
-                return ParseReleaseDict(dict);
+                using (var resp = await client.GetAsync(LatestApiUrl, ct))
+                {
+                    if (!resp.IsSuccessStatusCode)
+                        throw new Exception("GitHub 接口返回状态码 " + (int)resp.StatusCode);
+                    string json = await resp.Content.ReadAsStringAsync();
+                    var dict = ser.DeserializeObject(json) as Dictionary<string, object>;
+                    if (dict == null) throw new Exception("无法解析 GitHub Release 响应");
+                    var info = ParseReleaseDict(dict);
+                    info.Source = "github-api-latest";
+                    return info;
+                }
             }
+        }
+
+        private static async Task<UpdateInfo> CheckViaGitHubWebAsync(CancellationToken ct)
+        {
+            string tag = "";
+            using (var probeClient = CreateClient(12, false, false))
+            {
+                probeClient.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml");
+                using (var resp = await probeClient.GetAsync(WebLatestUrl, HttpCompletionOption.ResponseHeadersRead, ct))
+                {
+                    int code = (int)resp.StatusCode;
+                    Uri targetUri = null;
+                    if (code >= 300 && code < 400 && resp.Headers.Location != null)
+                    {
+                        targetUri = resp.Headers.Location.IsAbsoluteUri
+                            ? resp.Headers.Location
+                            : new Uri(new Uri(RepoUrl), resp.Headers.Location);
+                    }
+                    else if (resp.IsSuccessStatusCode && resp.RequestMessage != null)
+                    {
+                        targetUri = resp.RequestMessage.RequestUri;
+                    }
+                    else if (!resp.IsSuccessStatusCode)
+                    {
+                        throw new Exception("GitHub Web 返回状态码 " + code);
+                    }
+                    if (targetUri != null)
+                    {
+                        string path = targetUri.AbsolutePath.TrimEnd('/');
+                        int idx = path.LastIndexOf('/');
+                        if (idx >= 0 && idx + 1 < path.Length)
+                            tag = Uri.UnescapeDataString(path.Substring(idx + 1));
+                    }
+                }
+            }
+            if (string.IsNullOrEmpty(tag) || string.Equals(tag, "latest", StringComparison.OrdinalIgnoreCase) || string.Equals(tag, "releases", StringComparison.OrdinalIgnoreCase))
+                throw new Exception("未从 GitHub 页面解析到最新标签");
+
+            using (var client = CreateClient(15, false, true))
+            {
+                string expandedUrl = RepoUrl + "/releases/expanded_assets/" + Uri.EscapeDataString(tag);
+                string html = "";
+                using (var expResp = await client.GetAsync(expandedUrl, ct))
+                {
+                    if (expResp.IsSuccessStatusCode)
+                        html = await expResp.Content.ReadAsStringAsync();
+                }
+
+                var info = ParseExpandedAssetsHtml(tag, html);
+                info.Source = "github-web";
+                return info;
+            }
+        }
+
+        private static async Task<UpdateInfo> CheckViaCdnManifestAsync(CancellationToken ct)
+        {
+            using (var client = CreateClient(12, false))
+            {
+                var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                string[] urls = new[] { CdnPrimaryUrl, CdnMirrorUrl };
+                Exception lastEx = null;
+                foreach (var url in urls)
+                {
+                    try
+                    {
+                        using (var resp = await client.GetAsync(url, ct))
+                        {
+                            if (!resp.IsSuccessStatusCode)
+                            {
+                                lastEx = new Exception("CDN manifest HTTP " + (int)resp.StatusCode);
+                                continue;
+                            }
+                            string json = await resp.Content.ReadAsStringAsync();
+                            var dict = ser.DeserializeObject(json) as Dictionary<string, object>;
+                            if (dict == null) continue;
+                            var info = ParseReleaseDict(dict);
+                            if (!string.IsNullOrEmpty(info.LatestVersion))
+                            {
+                                info.Source = "cdn-mirror";
+                                return info;
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex) { lastEx = ex; }
+                }
+                if (lastEx != null) throw lastEx;
+                return null;
+            }
+        }
+
+        public static UpdateInfo ParseReleasesArray(object[] arr)
+        {
+            if (arr == null || arr.Length == 0) return null;
+            UpdateInfo best = null;
+            string bestPublished = "";
+            foreach (var obj in arr)
+            {
+                var d = obj as Dictionary<string, object>;
+                if (d == null) continue;
+                bool isDraft = d.ContainsKey("draft") && d["draft"] is bool && (bool)d["draft"];
+                bool isPre = d.ContainsKey("prerelease") && d["prerelease"] is bool && (bool)d["prerelease"];
+                if (isDraft || isPre) continue;
+
+                var cand = ParseReleaseDict(d);
+                if (string.IsNullOrEmpty(cand.LatestVersion)) continue;
+                string pub = JsonHelper.Str(d, "published_at");
+                if (best == null)
+                {
+                    best = cand;
+                    bestPublished = pub;
+                    continue;
+                }
+                int cmp = CompareVersions(cand.LatestVersion, best.LatestVersion);
+                if (cmp > 0 || (cmp == 0 && string.CompareOrdinal(pub, bestPublished) > 0))
+                {
+                    best = cand;
+                    bestPublished = pub;
+                }
+            }
+            return best;
+        }
+
+        public static UpdateInfo ParseExpandedAssetsHtml(string tag, string html)
+        {
+            var assets = new List<object>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(html))
+            {
+                var matches = HtmlAssetHrefRegex.Matches(html);
+                foreach (Match m in matches)
+                {
+                    string relPath = m.Groups[1].Value;
+                    if (string.IsNullOrEmpty(relPath) || !seen.Add(relPath)) continue;
+                    int slash = relPath.LastIndexOf('/');
+                    string rawName = slash >= 0 ? relPath.Substring(slash + 1) : relPath;
+                    string name = Uri.UnescapeDataString(rawName);
+                    var aDict = new Dictionary<string, object>
+                    {
+                        { "name", name },
+                        { "browser_download_url", "https://github.com" + relPath },
+                        { "size", 0L }
+                    };
+                    assets.Add(aDict);
+                }
+            }
+            var root = new Dictionary<string, object>
+            {
+                { "tag_name", tag ?? "" },
+                { "name", "QuarkBox " + (tag ?? "") },
+                { "body", "" },
+                { "html_url", RepoUrl + "/releases/tag/" + Uri.EscapeDataString(tag ?? "") },
+                { "assets", assets.ToArray() }
+            };
+            var info = ParseReleaseDict(root);
+            info.Source = "github-web";
+            return info;
         }
 
         public static UpdateInfo ParseReleaseDict(Dictionary<string, object> dict)
@@ -152,12 +370,12 @@ namespace QuarkBoxNative
                 info.AssetSize = JsonHelper.Long(chosen, "size");
             }
 
-            // Prefer version embedded in the platform asset name, fallback to release tag
-            string parsedVer = ExtractVersion(info.AssetName);
+            // Prefer release tag semver first, fallback to platform asset filename semver
+            string parsedVer = ExtractVersion(info.TagName);
             if (string.IsNullOrEmpty(parsedVer))
-                parsedVer = ExtractVersion(info.TagName);
+                parsedVer = ExtractVersion(info.AssetName);
             if (string.IsNullOrEmpty(parsedVer))
-                parsedVer = info.TagName.TrimStart('v', 'V');
+                parsedVer = info.TagName.TrimStart('v', 'V', ' ');
 
             info.LatestVersion = parsedVer;
             info.HasUpdate = !string.IsNullOrEmpty(info.LatestVersion) &&

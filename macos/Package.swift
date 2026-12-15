@@ -7,6 +7,9 @@ let package = Package(
     platforms: [
         .macOS(.v13)
     ],
+    dependencies: [
+        .package(path: "../apple-core")
+    ],
     products: [
         .executable(name: "QuarkBox", targets: ["QuarkBox"])
     ],
@@ -25,7 +28,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "QuarkBox",
-            dependencies: ["CLibMpvBridge"],
+            dependencies: [
+                "CLibMpvBridge",
+                .product(name: "QuarkBoxCore", package: "apple-core")
+            ],
             path: "Sources/QuarkBox",
             swiftSettings: [
                 .define("GL_SILENCE_DEPRECATION")

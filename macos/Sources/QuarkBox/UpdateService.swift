@@ -15,6 +15,7 @@ public struct AppUpdateInfo: Identifiable, Equatable {
     public let assetSize: Int64
     public let sha256Url: String
     public let hasUpdate: Bool
+    public let source: String
 }
 
 public struct UpdateDownloadProgress: Sendable {
@@ -32,10 +33,13 @@ public enum UpdateError: LocalizedError {
 }
 
 public enum UpdateService {
-    public static let fallbackVersion = "2.0.0"
+    public static let fallbackVersion = "2.1.0"
     public static let repoUrl = "https://github.com/hongyanmo/QuarkBox"
     private static let latestApiUrl = "https://api.github.com/repos/hongyanmo/QuarkBox/releases/latest"
-    private static let listApiUrl = "https://api.github.com/repos/hongyanmo/QuarkBox/releases?per_page=1"
+    private static let listApiUrl = "https://api.github.com/repos/hongyanmo/QuarkBox/releases?per_page=10"
+    private static let webLatestUrl = "https://github.com/hongyanmo/QuarkBox/releases/latest"
+    private static let cdnPrimaryUrl = "https://cdn.jsdelivr.net/gh/hongyanmo/QuarkBox@main/release-manifest.json"
+    private static let cdnMirrorUrl = "https://fastly.jsdelivr.net/gh/hongyanmo/QuarkBox@main/release-manifest.json"
 
     public static var currentVersion: String {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
@@ -44,46 +48,184 @@ public enum UpdateService {
         return fallbackVersion
     }
 
-    private static func makeRequest(url: URL, timeout: TimeInterval = 20) -> URLRequest {
-        var req = URLRequest(url: url, timeoutInterval: timeout)
+    private static func makeRequest(url: URL, timeout: TimeInterval = 18, githubApi: Bool = false) -> URLRequest {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
         req.setValue("QuarkBox-macOS/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        req.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+        req.setValue("no-cache", forHTTPHeaderField: "Pragma")
+        if githubApi {
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        }
         return req
     }
 
     public static func checkForUpdate() async throws -> AppUpdateInfo {
+        var stageErrors: [String] = []
+
+        // Stage 1 (Primary): GitHub Web redirect + expanded_assets HTML (zero REST API rate limit)
+        do {
+            return try await fetchViaGitHubWeb()
+        } catch {
+            stageErrors.append("web:\(error.localizedDescription)")
+        }
+
+        // Stage 2: Mainland-friendly CDN manifest fallback
+        do {
+            return try await fetchViaCdnManifest()
+        } catch {
+            stageErrors.append("cdn:\(error.localizedDescription)")
+        }
+
+        // Stage 3 (Last resort): GitHub Releases List/Latest API
+        do {
+            return try await fetchViaGitHubApi()
+        } catch {
+            stageErrors.append("api:\(error.localizedDescription)")
+        }
+
+        if stageErrors.contains(where: { $0.contains("403") }) {
+            throw UpdateError.message("暂时无法连接更新服务器（网络受限或 GitHub 接口限流），请稍后重试或前往发布页手动检查")
+        }
+        throw UpdateError.message("暂时无法连接更新服务器，请检查网络或代理后重试")
+    }
+
+    private static func fetchViaGitHubApi() async throws -> AppUpdateInfo {
         guard let latestURL = URL(string: latestApiUrl), let listURL = URL(string: listApiUrl) else {
             throw UpdateError.message("更新地址无效")
         }
 
-        let (data, resp) = try await URLSession.shared.data(for: makeRequest(url: latestURL))
-        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-
-        let dict: [String: Any]
-        if (200..<300).contains(status) {
-            guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                throw UpdateError.message("无法解析 GitHub Release 响应")
-            }
-            dict = obj
-        } else if status == 404 {
-            let (listData, listResp) = try await URLSession.shared.data(for: makeRequest(url: listURL))
-            let listStatus = (listResp as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200..<300).contains(listStatus) else {
-                throw UpdateError.message("GitHub 接口返回 HTTP \(listStatus)")
-            }
-            guard let arr = try JSONSerialization.jsonObject(with: listData) as? [[String: Any]], let first = arr.first else {
-                throw UpdateError.message("仓库暂未发布任何 Release 版本")
-            }
-            dict = first
-        } else {
-            throw UpdateError.message("GitHub 接口返回 HTTP \(status)")
+        let (listData, listResp) = try await URLSession.shared.data(for: makeRequest(url: listURL, githubApi: true))
+        let listStatus = (listResp as? HTTPURLResponse)?.statusCode ?? 0
+        if (200..<300).contains(listStatus),
+           let arr = try JSONSerialization.jsonObject(with: listData) as? [[String: Any]],
+           let picked = pickLatestRelease(arr) {
+            return picked
+        } else if listStatus != 404 && !(200..<300).contains(listStatus) {
+            throw UpdateError.message("GitHub 接口返回 HTTP \(listStatus)")
         }
 
-        return parseRelease(dict)
+        let (data, resp) = try await URLSession.shared.data(for: makeRequest(url: latestURL, githubApi: true))
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            throw UpdateError.message("GitHub 接口返回 HTTP \(status)")
+        }
+        guard let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw UpdateError.message("无法解析 GitHub Release 响应")
+        }
+        return parseRelease(dict, source: "github-api-latest")
     }
 
-    public static func parseRelease(_ dict: [String: Any]) -> AppUpdateInfo {
+    private static func fetchViaGitHubWeb() async throws -> AppUpdateInfo {
+        guard let webURL = URL(string: webLatestUrl) else {
+            throw UpdateError.message("更新页面地址无效")
+        }
+        var req = makeRequest(url: webURL, githubApi: false)
+        req.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+        let (_, resp) = try await URLSession.shared.data(for: req)
+        let httpResp = resp as? HTTPURLResponse
+        let status = httpResp?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            throw UpdateError.message("GitHub 页面返回 HTTP \(status)")
+        }
+        let tag = httpResp?.url?.lastPathComponent ?? ""
+        guard !tag.isEmpty, tag.lowercased() != "latest", tag.lowercased() != "releases" else {
+            throw UpdateError.message("未从 GitHub 页面解析到最新标签")
+        }
+
+        let encodedTag = tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? tag
+        var html = ""
+        if let expURL = URL(string: "\(repoUrl)/releases/expanded_assets/\(encodedTag)") {
+            var expReq = makeRequest(url: expURL, githubApi: false)
+            expReq.setValue("text/html", forHTTPHeaderField: "Accept")
+            if let (expData, expResp) = try? await URLSession.shared.data(for: expReq),
+               let expStatus = (expResp as? HTTPURLResponse)?.statusCode,
+               (200..<300).contains(expStatus) {
+                html = String(data: expData, encoding: .utf8) ?? ""
+            }
+        }
+        return parseExpandedAssetsHtml(tag: tag, html: html)
+    }
+
+    private static func fetchViaCdnManifest() async throws -> AppUpdateInfo {
+        var lastErr: Error?
+        for urlStr in [cdnPrimaryUrl, cdnMirrorUrl] {
+            guard let url = URL(string: urlStr) else { continue }
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: makeRequest(url: url, timeout: 12, githubApi: false))
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200..<300).contains(status) else {
+                    lastErr = UpdateError.message("CDN manifest HTTP \(status)")
+                    continue
+                }
+                if let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let info = parseRelease(dict, source: "cdn-mirror")
+                    if !info.latestVersion.isEmpty { return info }
+                }
+            } catch {
+                lastErr = error
+            }
+        }
+        throw lastErr ?? UpdateError.message("CDN 更新源不可用")
+    }
+
+    public static func pickLatestRelease(_ arr: [[String: Any]]) -> AppUpdateInfo? {
+        var best: AppUpdateInfo?
+        var bestPublished = ""
+        for dict in arr {
+            let isDraft = (dict["draft"] as? Bool) ?? false
+            let isPre = (dict["prerelease"] as? Bool) ?? false
+            if isDraft || isPre { continue }
+            let cand = parseRelease(dict, source: "github-api")
+            if cand.latestVersion.isEmpty { continue }
+            let pub = (dict["published_at"] as? String) ?? ""
+            if best == nil {
+                best = cand
+                bestPublished = pub
+                continue
+            }
+            let cmp = compareVersions(cand.latestVersion, best!.latestVersion)
+            if cmp > 0 || (cmp == 0 && pub > bestPublished) {
+                best = cand
+                bestPublished = pub
+            }
+        }
+        return best
+    }
+
+    public static func parseExpandedAssetsHtml(tag: String, html: String) -> AppUpdateInfo {
+        var assets: [[String: Any]] = []
+        var seen = Set<String>()
+        if !html.isEmpty,
+           let regex = try? NSRegularExpression(pattern: "href=\"(/hongyanmo/QuarkBox/releases/download/[^\"]+)\"", options: [.caseInsensitive]) {
+            let ns = html as NSString
+            for m in regex.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
+                guard m.numberOfRanges >= 2 else { continue }
+                let relPath = ns.substring(with: m.range(at: 1))
+                let lowerKey = relPath.lowercased()
+                if seen.contains(lowerKey) { continue }
+                seen.insert(lowerKey)
+                let rawName = (relPath as NSString).lastPathComponent
+                let name = rawName.removingPercentEncoding ?? rawName
+                assets.append([
+                    "name": name,
+                    "browser_download_url": "https://github.com" + relPath,
+                    "size": 0
+                ])
+            }
+        }
+        let encodedTag = tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? tag
+        let dict: [String: Any] = [
+            "tag_name": tag,
+            "name": "QuarkBox \(tag)",
+            "body": "",
+            "html_url": "\(repoUrl)/releases/tag/\(encodedTag)",
+            "assets": assets
+        ]
+        return parseRelease(dict, source: "github-web")
+    }
+
+    public static func parseRelease(_ dict: [String: Any], source: String = "") -> AppUpdateInfo {
         let cur = currentVersion
         let tagName = (dict["tag_name"] as? String) ?? ""
         let releaseName = ((dict["name"] as? String) ?? "").isEmpty ? tagName : ((dict["name"] as? String) ?? tagName)
@@ -117,9 +259,9 @@ public enum UpdateService {
         let assetUrl = (chosen?["browser_download_url"] as? String) ?? ""
         let assetSize = (chosen?["size"] as? NSNumber)?.int64Value ?? 0
 
-        let fromAsset = extractVersion(assetName)
         let fromTag = extractVersion(tagName)
-        let latest = !fromAsset.isEmpty ? fromAsset : (!fromTag.isEmpty ? fromTag : tagName.trimmingCharacters(in: CharacterSet(charactersIn: "vV")))
+        let fromAsset = extractVersion(assetName)
+        let latest = !fromTag.isEmpty ? fromTag : (!fromAsset.isEmpty ? fromAsset : tagName.trimmingCharacters(in: CharacterSet(charactersIn: "vV ")))
         let hasUpdate = !latest.isEmpty && compareVersions(latest, cur) > 0
 
         return AppUpdateInfo(
@@ -133,13 +275,14 @@ public enum UpdateService {
             assetUrl: assetUrl,
             assetSize: assetSize,
             sha256Url: sha256Url,
-            hasUpdate: hasUpdate
+            hasUpdate: hasUpdate,
+            source: source
         )
     }
 
     public static func extractVersion(_ text: String) -> String {
         guard !text.isEmpty,
-              let regex = try? NSRegularExpression(pattern: "v?(\\d+\\.\\d+(?:\\.\\d+)?)", options: [.caseInsensitive])
+              let regex = try? NSRegularExpression(pattern: "(?:^|[^a-zA-Z0-9])v?(\\d+\\.\\d+(?:\\.\\d+)?)", options: [.caseInsensitive])
         else { return "" }
         let ns = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
@@ -318,8 +461,14 @@ public enum UpdateService {
             if let mp = detachMount {
                 // Copy out of DMG before detaching so it stays usable
                 let copied = workDir.appendingPathComponent("QuarkBox.app")
-                _ = runSync("/usr/bin/ditto", [newApp.path, copied.path])
+                let status = runSync("/usr/bin/ditto", [newApp.path, copied.path])
                 _ = runSync("/usr/bin/hdiutil", ["detach", mp.path, "-quiet"])
+                var isDirectory: ObjCBool = false
+                guard status == 0,
+                      FileManager.default.fileExists(atPath: copied.appendingPathComponent("Contents/MacOS").path,
+                                                     isDirectory: &isDirectory), isDirectory.boolValue else {
+                    throw UpdateError.message("更新包复制或校验失败")
+                }
                 NSWorkspace.shared.open(copied)
                 NSWorkspace.shared.activateFileViewerSelecting([copied])
             } else {
@@ -331,27 +480,43 @@ public enum UpdateService {
 
         let scriptURL = workDir.appendingPathComponent("apply-update.sh")
         let pid = ProcessInfo.processInfo.processIdentifier
-        let detachCmd = detachMount != nil ? "/usr/bin/hdiutil detach \(shellQuote(detachMount!.path)) -quiet || true" : ":"
         let script = """
         #!/bin/bash
-        for i in $(seq 1 60); do
-          if ! kill -0 \(pid) 2>/dev/null; then break; fi
-          sleep 0.25
+        old="$1"
+        new="$2"
+        backup="$old.qb_bak"
+        work="$3"
+        mount="$4"
+        pid="$5"
+        cleanup() {
+          if [ -n "$mount" ]; then
+            /usr/bin/hdiutil detach "$mount" -quiet || return
+          fi
+          /bin/rm -rf "$work"
+        }
+        trap cleanup EXIT
+        for ((i=0; i<60; i++)); do
+          if ! kill -0 "$pid" 2>/dev/null; then break; fi
+          /bin/sleep 0.25
         done
-        sleep 0.3
-        /bin/rm -rf \(shellQuote(bundleURL.path))
-        /usr/bin/ditto \(shellQuote(newApp.path)) \(shellQuote(bundleURL.path))
-        \(detachCmd)
-        /usr/bin/open -n \(shellQuote(bundleURL.path))
-        sleep 2
-        /bin/rm -rf \(shellQuote(workDir.path))
+        if kill -0 "$pid" 2>/dev/null; then exit 1; fi
+        /bin/sleep 0.3
+        [ -d "$old/Contents/MacOS" ] && [ -d "$new/Contents/MacOS" ] || exit 1
+        /bin/rm -rf "$backup" && /bin/mv -f "$old" "$backup" || exit 1
+        if ! /usr/bin/ditto "$new" "$old" || [ ! -d "$old/Contents/MacOS" ]; then
+          /bin/rm -rf "$old" && /bin/mv -f "$backup" "$old" || exit 1
+          exit 1
+        fi
+        /bin/rm -rf "$backup"
+        /usr/bin/open -n "$old"
         """
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
         _ = runSync("/bin/chmod", ["+x", scriptURL.path])
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
-        p.arguments = [scriptURL.path]
+        p.arguments = [scriptURL.path, bundleURL.path, newApp.path, workDir.path,
+                       detachMount?.path ?? "", String(pid)]
         try p.run()
         return true
     }
@@ -384,10 +549,6 @@ public enum UpdateService {
         } catch {
             return -1
         }
-    }
-
-    private static func shellQuote(_ s: String) -> String {
-        return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     private static func findExpectedSha256(sumsText: String, assetName: String) -> String {

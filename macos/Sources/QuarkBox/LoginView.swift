@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import QuarkBoxCore
 
 struct LoginView: View {
     @EnvironmentObject var app: AppState

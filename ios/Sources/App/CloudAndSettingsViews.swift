@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import QuarkBoxCore
 
 struct CloudBrowserViewIOS: View {
     @EnvironmentObject var app: AppStateIOS
@@ -174,7 +175,7 @@ struct CloudBrowserViewIOS: View {
                 let raw = prov == "115"
                     ? try await app.net115.listDir(cid: dir.fid)
                     : try await app.quark.listDir(fid: dir.fid)
-                entries = raw.filter { $0.isDir || MediaParser.isVideo($0.name) }
+                entries = raw.filter { $0.isDir || MediaParser.isVideoOrDisc($0.name) }
                 loading = false
             } catch {
                 errText = error.localizedDescription
@@ -186,6 +187,12 @@ struct CloudBrowserViewIOS: View {
 
 struct SettingsViewIOS: View {
     @EnvironmentObject var app: AppStateIOS
+    @State private var tmdbApiKeyInput = ""
+    @State private var tmdbApiBaseInput = "https://api.tmdb.org/3"
+    @State private var tmdbImageBaseInput = "https://image.tmdb.org/t/p/w500"
+    @State private var preferTmdb = true
+    @State private var tmdbStatusMsg = ""
+    @State private var testingTmdb = false
 
     var body: some View {
         List {
@@ -245,6 +252,87 @@ struct SettingsViewIOS: View {
                 .listRowBackground(CinemaTheme.surface)
             }
 
+            Section("多端云端互通与刮削") {
+                Toggle(isOn: Binding(
+                    get: { app.autoCloudSync },
+                    set: { app.setAutoCloudSync($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("夸克账号多端自动互通").foregroundColor(CinemaTheme.ivory)
+                        Text("启动/登录自动拉取，扫描/改名/播放进度自动上传至 QuarkBox同步 目录")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(CinemaTheme.muted)
+                    }
+                }
+                .tint(CinemaTheme.amber)
+                .listRowBackground(CinemaTheme.surface)
+
+                Button("立即云端双向同步") {
+                    Task { await app.cloudSyncNow() }
+                }
+                .disabled(!app.quarkLoggedIn)
+                .foregroundColor(CinemaTheme.amberBright)
+                .listRowBackground(CinemaTheme.surface)
+            }
+
+            Section("TMDB CN 优化刮削器（免 Host 国内直连）") {
+                Toggle("优先使用 TMDB CN 中文刮削", isOn: $preferTmdb)
+                    .tint(CinemaTheme.amber)
+                    .foregroundColor(CinemaTheme.ivory)
+                    .listRowBackground(CinemaTheme.surface)
+                TextField("TMDB API Key (v3) 或 Token (v4)", text: $tmdbApiKeyInput)
+                    .autocorrectionDisabled()
+                    .foregroundColor(CinemaTheme.ivory)
+                    .listRowBackground(CinemaTheme.surface)
+                TextField("API Base (https://api.tmdb.org/3)", text: $tmdbApiBaseInput)
+                    .autocorrectionDisabled()
+                    .foregroundColor(CinemaTheme.ivory)
+                    .listRowBackground(CinemaTheme.surface)
+                TextField("Image Base (https://image.tmdb.org/t/p/w500)", text: $tmdbImageBaseInput)
+                    .autocorrectionDisabled()
+                    .foregroundColor(CinemaTheme.ivory)
+                    .listRowBackground(CinemaTheme.surface)
+                if !tmdbStatusMsg.isEmpty {
+                    Text(tmdbStatusMsg)
+                        .font(.system(size: 12))
+                        .foregroundColor(tmdbStatusMsg.contains("成功") ? CinemaTheme.success : CinemaTheme.amber)
+                        .listRowBackground(CinemaTheme.surface)
+                }
+                HStack {
+                    Button("保存 TMDB 配置") {
+                        app.store.config.tmdbApiKey = tmdbApiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        app.store.config.tmdbApiBase = tmdbApiBaseInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        app.store.config.tmdbImageBase = tmdbImageBaseInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        app.store.config.preferTmdbScraper = preferTmdb
+                        app.store.saveConfig()
+                        tmdbStatusMsg = "已保存 TMDB 配置"
+                    }
+                    .foregroundColor(CinemaTheme.amberBright)
+                    Spacer()
+                    Button(testingTmdb ? "测试中…" : "测试连通性") {
+                        testingTmdb = true
+                        let k = tmdbApiKeyInput
+                        let b = tmdbApiBaseInput
+                        Task {
+                            let (_, msg) = await app.meta.testTmdbConnection(apiKey: k, apiBase: b)
+                            await MainActor.run {
+                                tmdbStatusMsg = msg
+                                testingTmdb = false
+                            }
+                        }
+                    }
+                    .disabled(testingTmdb)
+                    .foregroundColor(CinemaTheme.ivory)
+                }
+                .listRowBackground(CinemaTheme.surface)
+            }
+            .onAppear {
+                tmdbApiKeyInput = app.store.config.tmdbApiKey
+                tmdbApiBaseInput = app.store.config.tmdbApiBase
+                tmdbImageBaseInput = app.store.config.tmdbImageBase
+                preferTmdb = app.store.config.preferTmdbScraper
+            }
+
             Section("片库管理") {
                 Button("立即同步网盘片库") { app.startScan() }
                     .foregroundColor(CinemaTheme.amberBright)
@@ -260,6 +348,28 @@ struct SettingsViewIOS: View {
             }
 
             Section("关于与更新") {
+                if let upd = app.latestDetectedUpdate, upd.hasUpdate {
+                    Button {
+                        app.updateInfo = upd
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("发现新版本 v\(upd.latestVersion)")
+                                    .font(.system(size: 14.5, weight: .bold))
+                                    .foregroundColor(CinemaTheme.amberBright)
+                                Text(upd.assetName.isEmpty ? "点击查看版本说明与下载链接" : "点击查看更新并下载 \(upd.assetName)")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(CinemaTheme.muted)
+                            }
+                            Spacer()
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 18))
+                                .foregroundColor(CinemaTheme.amber)
+                        }
+                    }
+                    .listRowBackground(CinemaTheme.surface)
+                }
+
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("QuarkBox iOS Native v\(UpdateServiceIOS.currentVersion)")
@@ -280,6 +390,7 @@ struct SettingsViewIOS: View {
             }
         }
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .background(CinemaTheme.bg.ignoresSafeArea())
         .navigationTitle("设置")
     }
@@ -407,6 +518,9 @@ struct LoginSheetIOS: View {
                 validating = false
                 app.showToast("\(prov == "115" ? "115 网盘" : "夸克网盘")已连接")
                 dismiss()
+                if prov != "115" && app.store.config.autoCloudSync {
+                    Task { await app.pullCloudSyncIfAvailable() }
+                }
             } catch {
                 validating = false
                 statusMsg = "校验失败：\(error.localizedDescription)"
@@ -452,6 +566,9 @@ struct LoginSheetIOS: View {
                             app.syncFromStore()
                             app.showToast("夸克网盘扫码登录成功")
                             dismiss()
+                            if app.store.config.autoCloudSync {
+                                Task { await app.pullCloudSyncIfAvailable() }
+                            }
                             return
                         } else if res.status == "expired" {
                             statusMsg = "二维码已过期，请点击刷新"

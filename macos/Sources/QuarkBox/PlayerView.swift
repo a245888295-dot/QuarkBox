@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import QuarkBoxCore
 
 private struct CenterFeedbackState: Equatable {
     let id = UUID()
@@ -74,11 +75,24 @@ struct PlayerView: View {
 
     // Subtitles
     @State private var cloudSubs: [SubtitleTrack] = []
+    @State private var onlineSubs: [OnlineSubtitleCandidate] = []
     @State private var activeCloudSubFid: String = ""
+    @State private var activeOnlineSubUrl: String = ""
     @State private var activeExternalSubPath: String = ""
+    @State private var externalSubIsAutoOnline: Bool = false
+    @State private var userManualSubOverride: Bool = false
+    @State private var detectedHardsub: Bool = false
+    @State private var hardsubGuardRunning: Bool = false
+    @State private var onlineSubSearched: Bool = false
+    @State private var onlineSubSearching: Bool = false
     @State private var subEnabled: Bool = true
     @State private var subScale: Double = 1.0
     @State private var subDelay: Double = 0.0
+    @State private var subPos: Double = 100
+    @State private var subAlignX: String = "center"
+    @State private var hoveringSubtitle = false
+    @State private var subtitleDragStart: (pos: Double, alignment: Int)?
+    @State private var subtitleDragAnchorIndex: Int?
 
     // HUD & cinema micro-interactions
     @State private var hudVisible: Bool = true
@@ -87,6 +101,11 @@ struct PlayerView: View {
     @State private var isHoveringSeek: Bool = false
     @State private var dragSeekPos: Double = 0
     @State private var hoverSeekRatio: Double?
+    @State private var activeProxyUrl: String?
+    @State private var subtitleRevision = 0
+    @State private var audioRevision = 0
+    @State private var pendingAudioKey: String?
+    @State private var audioRecheckAt: Int64 = 0
     @State private var loadGeneration: Int = 0
     @State private var lastProgressSaveMs: Int64 = 0
     @State private var eofHandled: Bool = false
@@ -114,6 +133,10 @@ struct PlayerView: View {
 
     private var audioTracks: [MpvTrackInfo] { tracks.filter { $0.type == "audio" } }
     private var mpvSubTracks: [MpvTrackInfo] { tracks.filter { $0.type == "sub" } }
+    private var isExternalSubtitleActive: Bool {
+        subEnabled && (!activeExternalSubPath.isEmpty || mpvSubTracks.first(where: { $0.selected })?.external == true)
+    }
+    private var showEpisodeDrawer: Bool { activePopup == .episodes }
     private var showControls: Bool { hudVisible || activePopup != .none || isPaused }
 
     var body: some View {
@@ -133,6 +156,9 @@ struct PlayerView: View {
                             togglePlayPauseWithFeedback()
                         }
                     }
+                if isExternalSubtitleActive && activePopup == .none && !showEpisodeDrawer {
+                    subtitleDragArea
+                }
             } else {
                 missingMpvView
             }
@@ -347,7 +373,7 @@ struct PlayerView: View {
             }
 
             // Animated Episode Drawer (right side)
-            if activePopup == .episodes {
+            if showEpisodeDrawer {
                 HStack {
                     Spacer()
                     episodeDrawer
@@ -372,6 +398,8 @@ struct PlayerView: View {
             volume = app.store.getPrefDouble("volume", fallback: 100)
             speed = app.store.getPrefDouble("speed", fallback: 1.0)
             subScale = app.store.getPrefDouble("subScale", fallback: 1.0)
+            subPos = max(5, min(100, app.store.getPrefDouble("subPos", fallback: 100)))
+            subAlignX = MpvPlayerEngine.normalizedSubAlignX(app.store.getPrefStr("subAlignX", fallback: "center"))
             vidBrightness = app.store.getPrefDouble("videoBrightness", fallback: 0)
             vidContrast = app.store.getPrefDouble("videoContrast", fallback: 0)
             vidSaturation = app.store.getPrefDouble("videoSaturation", fallback: 0)
@@ -386,12 +414,119 @@ struct PlayerView: View {
         .onDisappear {
             removeKeyMonitor()
             saveProgressNow()
+            loadGeneration += 1
+            releaseProxyStream()
             engine.stopPlayback()
             engine.shutdown()
         }
         .onReceive(pollTimer) { _ in
             pollPlayback()
         }
+    }
+
+    private var subtitleDragArea: some View {
+        GeometryReader { geo in
+            let size = geo.size
+            let alignments = ["left", "center", "right"]
+            let index = alignments.firstIndex(of: subAlignX) ?? 1
+            let anchorIndex = subtitleDragAnchorIndex ?? index
+            let highlighted = hoveringSubtitle || subtitleDragStart != nil
+            // Keep the handle reachable above the transport controls at 100%.
+            let inset = min(size.height / 2, showControls ? 120 : 38)
+            let y = max(inset, min(size.height - inset, size.height * CGFloat(subPos / 100) - 38))
+            Color.clear
+                .frame(width: min(size.width * 0.42, 460), height: 60)
+                .contentShape(Rectangle())
+                .overlay {
+                    if highlighted {
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(CinemaTheme.amber.opacity(0.5), lineWidth: 1)
+                            .overlay(alignment: .top) {
+                                Text("按住拖动外挂字幕 · 双击复位")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(CinemaTheme.amber)
+                                    .padding(.horizontal, 10).padding(.vertical, 4)
+                                    .background(CinemaTheme.surface.opacity(0.85), in: Capsule())
+                                    .offset(y: -11)
+                            }
+                            .allowsHitTesting(false)
+                    }
+                }
+                .onHover { hoveringSubtitle = $0 }
+                .gesture(
+                    DragGesture(minimumDistance: 6, coordinateSpace: .global)
+                        .onChanged { value in
+                            guard size.height > 0, size.width > 0 else { return }
+                            let anchor = subtitleDragAnchorIndex ?? index
+                            subtitleDragAnchorIndex = anchor
+                            let start = subtitleDragStart ?? (pos: subPos, alignment: anchor)
+                            subtitleDragStart = start
+                            subPos = max(5, min(100, start.pos + 100 * Double(value.translation.height / size.height)))
+                            engine.setSubPos(subPos)
+                            let steps = Int((value.translation.width / max(80, size.width * 0.2)).rounded())
+                            let next = alignments[max(0, min(2, anchor + steps))]
+                            if next != subAlignX {
+                                subAlignX = next
+                                engine.setSubAlignX(subAlignX)
+                            }
+                        }
+                        .onEnded { _ in
+                            subtitleDragStart = nil
+                            subtitleDragAnchorIndex = nil
+                            saveSubtitlePosition()
+                        }
+                )
+                .onTapGesture(count: 2) { resetSubtitlePosition() }
+                .onTapGesture { wakeHud() }
+                .position(x: size.width * (0.32 + 0.18 * CGFloat(anchorIndex)), y: y)
+        }
+        .onDisappear {
+            hoveringSubtitle = false
+            subtitleDragStart = nil
+            subtitleDragAnchorIndex = nil
+        }
+    }
+
+    private func configureSelectedSubtitle(external: Bool) {
+        engine.setSubVisible(true)
+        engine.setSubScale(subScale)
+        engine.setSubDelay(subDelay)
+        applySubtitlePosition(external: external)
+    }
+
+    private func applySubtitlePosition(external: Bool) {
+        if external {
+            engine.setSubPos(subPos)
+            engine.setSubAlignX(subAlignX)
+            if abs(subPos - 100) > 0.5 || subAlignX != "center" {
+                engine.setSubAssOverride("force")
+            } else {
+                engine.setSubAssOverride("no")
+            }
+        } else {
+            engine.setSubPos(100)
+            engine.setSubAlignX("center")
+            engine.setSubAssOverride("no")
+        }
+    }
+
+    private func saveSubtitlePosition() {
+        app.store.savePref("subPos", subPos)
+        app.store.savePref("subAlignX", subAlignX)
+    }
+
+    private func adjustSubtitlePosition(_ delta: Double) {
+        subPos = max(5, min(100, subPos + delta))
+        engine.setSubPos(subPos)
+        saveSubtitlePosition()
+    }
+
+    private func resetSubtitlePosition() {
+        subPos = 100
+        subAlignX = "center"
+        applySubtitlePosition(external: true)
+        saveSubtitlePosition()
+        showPlayerToast("已重置字幕位置")
     }
 
     private var missingMpvView: some View {
@@ -580,7 +715,7 @@ struct PlayerView: View {
                         }
                     }
 
-                    if audioTracks.count > 1 {
+                    if !audioTracks.isEmpty {
                         hudPill("音轨", active: activePopup == .audio) {
                             togglePopup(.audio)
                         }
@@ -788,15 +923,18 @@ struct PlayerView: View {
                 Text("提示：网盘云端转码流会剥离 MKV 内嵌字幕")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(CinemaTheme.amber)
-                Button {
-                    subEnabled = true
-                    switchResolution(to: rawVar)
-                } label: {
-                    Text("一键切换「原画直链」加载内嵌字幕")
-                        .font(.system(size: 12, weight: .bold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(PrimaryAmberButtonStyle(compact: true))
+                    Button {
+                        subEnabled = true
+                        activeCloudSubFid = ""
+                        activeOnlineSubUrl = ""
+                        activeExternalSubPath = ""
+                        switchResolution(to: rawVar)
+                    } label: {
+                        Text("一键切换「原画直链」加载内嵌字幕")
+                            .font(.system(size: 12, weight: .bold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(PrimaryAmberButtonStyle(compact: true))
             }
             .padding(8)
             .background(CinemaTheme.amberSoft)
@@ -806,38 +944,88 @@ struct PlayerView: View {
 
         let anySelected = subEnabled && mpvSubTracks.contains(where: { $0.selected })
         popupItem(title: "关闭字幕", badge: "", active: !anySelected) {
+            subtitleRevision += 1
             subEnabled = false
+            userManualSubOverride = true
+            externalSubIsAutoOnline = false
             activeCloudSubFid = ""
+            activeOnlineSubUrl = ""
             activeExternalSubPath = ""
             engine.setSubTrack(0)
             engine.setSubVisible(false)
+            engine.removeExternalSubtitles()
             showPlayerToast("已关闭字幕")
             activePopup = .none
         }
 
-        ForEach(cloudSubs) { cs in
-            let active = subEnabled && activeCloudSubFid == cs.fid && anySelected
-            let shortName = (cs.name as NSString).deletingPathExtension
-            popupItem(title: shortName, badge: "网盘 · \(cs.ext.uppercased())", active: active) {
-                activePopup = .none
-                showPlayerToast("正在加载网盘字幕…")
-                let gen = loadGeneration
-                Task { await attachCloudSubtitle(cs, generation: gen, silent: false) }
-            }
+        if detectedHardsub {
+            Text("已检测到画面内嵌硬字幕（已自动停用重叠外挂，仍可手动切换）")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(CinemaTheme.amber)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
         }
 
-        ForEach(mpvSubTracks) { ms in
-            if !(ms.external && !activeExternalSubPath.isEmpty && ms.externalFilename == activeExternalSubPath) {
-                popupItem(title: ms.displayName, badge: ms.external ? "本地" : "内挂", active: subEnabled && ms.selected) {
-                    subEnabled = true
-                    activeCloudSubFid = ""
-                    activeExternalSubPath = ms.external ? ms.externalFilename : ""
-                    engine.setSubTrack(ms.id)
-                    engine.setSubVisible(true)
-                    showPlayerToast("已切换字幕：\(ms.displayName)")
-                    activePopup = .none
+        let isTvItem = currentItem.kind == "tv"
+        let orderedCloudSubs = MediaParser.sortSubtitlesForFile(cloudSubs, file: currentFile, isTv: isTvItem)
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(orderedCloudSubs) { cs in
+                    let active = subEnabled && activeCloudSubFid == cs.fid && anySelected
+                    let sc = MediaParser.scoreSubtitleForFile(cs, file: currentFile, isTv: isTvItem)
+                    let shortName = (cs.name as NSString).deletingPathExtension
+                    let tag = (isTvItem && sc >= 450 ? "本集 · " : "网盘 · ") + cs.ext.uppercased()
+                    popupItem(title: shortName, badge: tag, active: active) {
+                        activePopup = .none
+                        showPlayerToast("正在加载网盘字幕…")
+                        let gen = loadGeneration
+                        let revision = beginManualSubtitle()
+                        Task { await attachCloudSubtitle(cs, generation: gen, silent: false, manualRevision: revision) }
+                    }
+                }
+
+                ForEach(mpvSubTracks) { ms in
+                    if !(ms.external && !activeExternalSubPath.isEmpty && ms.externalFilename == activeExternalSubPath) {
+                        popupItem(title: ms.displayName, badge: ms.external ? "本地" : "内挂", active: subEnabled && ms.selected) {
+                            subtitleRevision += 1
+                            subEnabled = true
+                            userManualSubOverride = true
+                            externalSubIsAutoOnline = false
+                            UserDefaults.standard.removeObject(forKey: "qb_hardsub_\(currentFile.fid)")
+                            activeCloudSubFid = ""
+                            activeOnlineSubUrl = ""
+                            activeExternalSubPath = ms.external ? ms.externalFilename : ""
+                            if !ms.external { engine.removeExternalSubtitles() }
+                            engine.setSubTrack(ms.id)
+                            configureSelectedSubtitle(external: ms.external)
+                            tracks = engine.getTracks()
+                            showPlayerToast("已切换字幕：\(ms.displayName)")
+                            activePopup = .none
+                        }
+                    }
+                }
+
+                if !onlineSubs.isEmpty {
+                    Divider().background(CinemaTheme.line).padding(.vertical, 4)
+                    ForEach(onlineSubs.prefix(10)) { os in
+                        let shortName = (os.name as NSString).deletingPathExtension
+                        let badge = "在线 · \(os.language) · \(os.ext.uppercased())"
+                        popupItem(title: shortName, badge: badge, active: subEnabled && activeOnlineSubUrl == os.url && anySelected) {
+                            activePopup = .none
+                            showPlayerToast("正在下载在线字幕…")
+                            let gen = loadGeneration
+                            let revision = beginManualSubtitle()
+                            Task { await attachOnlineSubtitle(os, generation: gen, silent: false, manualRevision: revision) }
+                        }
+                    }
                 }
             }
+        }
+        .frame(maxHeight: isExternalSubtitleActive ? 216 : 280)
+
+        popupItem(title: onlineSubSearching ? "正在搜索在线字幕…" : "搜索 / 刷新在线字幕", badge: "115 / 迅雷", active: false) {
+            let gen = loadGeneration
+            Task { await ensureOnlineSubtitleFallback(generation: gen, autoAttach: false, forceRefresh: true) }
         }
 
         popupItem(title: "+ 加载本地字幕文件…", badge: "SRT / ASS", active: false) {
@@ -865,6 +1053,17 @@ struct PlayerView: View {
             engine.setSubDelay(subDelay)
         }
 
+        if isExternalSubtitleActive {
+            tuneRow(label: "位置", valueText: "\(Int(subPos.rounded()))%") {
+                adjustSubtitlePosition(-5)
+            } onPlus: {
+                adjustSubtitlePosition(5)
+            }
+            Button("重置位置") { resetSubtitlePosition() }
+                .buttonStyle(GlassPillButtonStyle(compact: true))
+                .padding(.horizontal, 6)
+        }
+
         Text("提示：也可以直接把本地 .ass / .srt 字幕拖入播放画面")
             .font(.system(size: 11))
             .foregroundColor(CinemaTheme.muted2)
@@ -888,13 +1087,23 @@ struct PlayerView: View {
 
     @ViewBuilder
     private var audioPopupContent: some View {
-        popupHeader("音轨切换")
+        popupHeader("音轨与声道设置")
         ForEach(audioTracks) { a in
             popupItem(title: a.displayName, badge: a.codec.uppercased(), active: a.selected) {
+                audioRevision += 1
+                pendingAudioKey = nil
                 engine.setAudioTrack(a.id)
                 showPlayerToast("已切换音轨：\(a.displayName)")
                 activePopup = .none
             }
+        }
+        let stereoOn = app.store.getPrefStr("audioChannels", fallback: "auto-safe") == "stereo"
+        popupItem(title: "多声道转立体声 (修复无声)", badge: stereoOn ? "已开启" : "关闭", active: stereoOn) {
+            let next = stereoOn ? "auto-safe" : "stereo"
+            engine.setAudioChannels(next)
+            app.store.savePref("audioChannels", next)
+            showPlayerToast(stereoOn ? "已恢复自动声道布局" : "已强制下混为 2.0 立体声")
+            activePopup = .none
         }
     }
 
@@ -1140,7 +1349,11 @@ struct PlayerView: View {
             "解码渲染：\(hwLine) · 丢帧 \(drops)",
             String(format: "网络缓冲：%.1fs · %@", cacheDur, speedStr)
         ]
-        if !isRaw {
+        if activeProxyUrl != nil {
+            let ahead = LocalStreamProxy.shared.currentBufferedAheadBytes
+            let status = LocalStreamProxy.shared.isThrottled ? " · 限流退避中，已降低并发" : ""
+            lines.append("代理预读：\(ahead > 0 ? Self.formatBytes(ahead) : "0 B")\(status)")
+        } else if !isRaw {
             lines.append("提示：云端转码会压低码率并转为 SDR/立体声，切换「清晰度 → 原画直链」可享原片高码率")
         }
         statsText = lines.joined(separator: "\n")
@@ -1310,11 +1523,22 @@ struct PlayerView: View {
     @MainActor
     private func openMedia(item: MediaItem, file: MediaFile) {
         saveProgressNow()
+        releaseProxyStream()
+        pendingAudioKey = nil
         currentItem = item
         currentFile = file
         cloudSubs = item.subtitles
+        onlineSubs = []
         activeCloudSubFid = ""
+        activeOnlineSubUrl = ""
         activeExternalSubPath = ""
+        externalSubIsAutoOnline = false
+        userManualSubOverride = false
+        detectedHardsub = UserDefaults.standard.string(forKey: "qb_hardsub_\(file.fid)") == "1"
+        hardsubGuardRunning = false
+        subDelay = 0.0
+        onlineSubSearched = false
+        onlineSubSearching = false
         subEnabled = true
         eofHandled = false
         errorMessage = ""
@@ -1371,19 +1595,18 @@ struct PlayerView: View {
                 engine.setSpeed(speed)
                 engine.setSubScale(subScale)
                 engine.setSubDelay(subDelay)
+                applySubtitlePosition(external: false)
                 engine.setBrightness(vidBrightness)
                 engine.setContrast(vidContrast)
                 engine.setSaturation(vidSaturation)
                 engine.setGamma(vidGamma)
                 engine.setAspectMode(aspectMode)
+                let audCh = app.store.getPrefStr("audioChannels", fallback: "auto-safe")
+                engine.setAudioChannels(audCh)
                 engine.setHwdec(hwdecEnabled)
                 engine.loadMedia(url: resolvePlayableUrl(for: picked, is115: is115), startSeconds: startSec)
 
-                if let defSub = pickBestSubtitle(for: file) {
-                    await attachCloudSubtitle(defSub, generation: gen, silent: true)
-                } else {
-                    await ensureBestEmbeddedSubtitle(generation: gen)
-                }
+                await ensureBestEmbeddedSubtitle(generation: gen)
             } catch {
                 guard gen == loadGeneration else { return }
                 loadingText = ""
@@ -1392,7 +1615,17 @@ struct PlayerView: View {
         }
     }
 
+    @MainActor
+    private func releaseProxyStream() {
+        if let url = activeProxyUrl {
+            LocalStreamProxy.shared.unregisterStream(url)
+            activeProxyUrl = nil
+        }
+    }
+
+    @MainActor
     private func resolvePlayableUrl(for variant: VideoVariant, is115: Bool) -> String {
+        releaseProxyStream()
         let isRaw = variant.isOriginal || variant.format.lowercased() == "direct"
         guard isRaw else { return variant.url }
         let ck = is115 ? (variant.cookie.isEmpty ? app.net115.cookie : variant.cookie) : app.quark.cookie
@@ -1404,15 +1637,32 @@ struct PlayerView: View {
             : (variant.referer.isEmpty ? "https://pan.quark.cn/" : variant.referer)
         let orig = is115 ? Netdisk115Client.origin115 : "https://pan.quark.cn"
         let sz = variant.size > 0 ? variant.size : currentFile.size
-        return LocalStreamProxy.shared.registerStream(
+        let fidSnap = currentFile.fid
+        let pcSnap = currentFile.pickCode
+        let qClient = app.quark
+        let n115Client = app.net115
+        let refresh: @Sendable () async -> (url: String, cookie: String)? = {
+            if is115 {
+                let code = pcSnap.isEmpty ? fidSnap : pcSnap
+                guard !code.isEmpty,
+                      let result = try? await n115Client.getDownloadUrlWithCookie(pickCode: code, force: true) else { return nil }
+                return (result.url, result.cookie.isEmpty ? n115Client.cookie : result.cookie)
+            }
+            guard !fidSnap.isEmpty, let url = try? await qClient.getDownloadUrl(fid: fidSnap, force: true) else { return nil }
+            return (url, qClient.cookie)
+        }
+        let proxy = LocalStreamProxy.shared.registerStream(
             remoteUrl: variant.url,
             cookie: ck,
             userAgent: ua,
             referer: ref,
             origin: orig,
             knownSize: sz,
-            ext: currentFile.ext.isEmpty ? "mkv" : currentFile.ext
-        ) ?? variant.url
+            ext: currentFile.ext.isEmpty ? "mkv" : currentFile.ext,
+            refreshAuth: refresh
+        )
+        activeProxyUrl = proxy
+        return proxy ?? variant.url
     }
 
     private func applyHeaders(for variant: VideoVariant, is115: Bool) {
@@ -1434,37 +1684,271 @@ struct PlayerView: View {
     }
 
     @MainActor
+    private func beginManualSubtitle() -> Int {
+        subtitleRevision += 1
+        userManualSubOverride = true
+        return subtitleRevision
+    }
+
+    @MainActor
+    private func canAttachSubtitle(_ gen: Int, manualRevision: Int? = nil) -> Bool {
+        guard gen == loadGeneration else { return false }
+        if let revision = manualRevision {
+            // A new manual selection can re-enable previously disabled subtitles.
+            return userManualSubOverride && revision == subtitleRevision
+        }
+        return subEnabled && !userManualSubOverride && !detectedHardsub && activeExternalSubPath.isEmpty
+    }
+
+    @MainActor
     private func ensureBestEmbeddedSubtitle(generation gen: Int) async {
         for _ in 0..<24 {
-            guard gen == loadGeneration else { return }
-            if !activeExternalSubPath.isEmpty || !subEnabled { return }
-            let curTracks = engine.getTracks()
-            let embSubs = curTracks.filter { $0.type == "sub" && !$0.external }
-            if !embSubs.isEmpty {
-                tracks = curTracks
-                if let zh = embSubs.first(where: { isChineseSubTrack($0) }) {
-                    if !zh.selected { engine.setSubTrack(zh.id) }
-                } else if !embSubs.contains(where: { $0.selected }) {
-                    engine.setSubTrack(embSubs[0].id)
-                }
-                engine.setSubVisible(true)
-                engine.setSubScale(subScale)
-                engine.setSubDelay(subDelay)
-                tracks = engine.getTracks()
-                return
-            }
-            if engine.getDuration() > 0 && engine.getInt64("video-params/w") > 0 {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                let lateSubs = engine.getTracks().filter { $0.type == "sub" && !$0.external }
-                if !lateSubs.isEmpty {
-                    let chosen = lateSubs.first(where: { isChineseSubTrack($0) }) ?? lateSubs[0]
-                    engine.setSubTrack(chosen.id)
-                    engine.setSubVisible(true)
-                    tracks = engine.getTracks()
-                }
-                return
-            }
+            guard canAttachSubtitle(gen) else { return }
+            if engine.getDuration() > 0 && engine.getInt64("video-params/w") > 0 { break }
             try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        guard canAttachSubtitle(gen) else { return }
+
+        var embSubs = engine.getTracks().filter { $0.type == "sub" && !$0.external }
+        for _ in 0..<5 where embSubs.isEmpty {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard canAttachSubtitle(gen) else { return }
+            embSubs = engine.getTracks().filter { $0.type == "sub" && !$0.external }
+        }
+
+        if !embSubs.isEmpty {
+            let chosen = embSubs.first(where: { isChineseSubTrack($0) }) ?? embSubs.first(where: { $0.selected }) ?? embSubs[0]
+            engine.removeExternalSubtitles()
+            engine.setSubTrack(chosen.id)
+            configureSelectedSubtitle(external: false)
+            tracks = engine.getTracks()
+            return
+        }
+
+        if let defSub = pickBestSubtitle(for: currentFile) {
+            await attachCloudSubtitle(defSub, generation: gen, silent: true)
+            return
+        }
+
+        await ensureOnlineSubtitleFallback(generation: gen, autoAttach: true)
+    }
+
+    @MainActor
+    private func attachOnlineSubtitle(_ sub: OnlineSubtitleCandidate, generation gen: Int, silent: Bool, manualRevision: Int) async {
+        for _ in 0..<40 {
+            guard canAttachSubtitle(gen, manualRevision: manualRevision) else { return }
+            if engine.getDuration() > 0 && engine.getInt64("video-params/w") > 0 { break }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        guard canAttachSubtitle(gen, manualRevision: manualRevision) else { return }
+        let vidDur = engine.getDuration()
+        guard let localUrl = await OnlineSubtitleService.downloadToLocal(store: app.store, sub: sub, videoDurationSec: vidDur) else {
+            if !silent && canAttachSubtitle(gen, manualRevision: manualRevision) { showPlayerToast("在线字幕文件无效或时间轴不匹配") }
+            return
+        }
+        guard canAttachSubtitle(gen, manualRevision: manualRevision) else { return }
+        UserDefaults.standard.removeObject(forKey: "qb_hardsub_\(currentFile.fid)")
+        externalSubIsAutoOnline = false
+        activeExternalSubPath = localUrl.path
+        activeOnlineSubUrl = sub.url
+        activeCloudSubFid = ""
+        subEnabled = true
+
+        engine.removeExternalSubtitles()
+        engine.addSubtitle(localPath: localUrl.path, select: true)
+        configureSelectedSubtitle(external: true)
+        tracks = engine.getTracks()
+        let cleanName = (sub.name as NSString).deletingPathExtension
+        showPlayerToast(silent ? "已自动匹配在线字幕：\(cleanName)" : "已切换在线字幕：\(cleanName)")
+    }
+
+    private func captureAndAnalyzePair(generation gen: Int, tag: String) async -> HardsubPairResult? {
+        guard gen == loadGeneration, engine.isReady else { return nil }
+        let tmp = NSTemporaryDirectory()
+        let p1 = (tmp as NSString).appendingPathComponent("qb_hs_\(tag)_a.png")
+        let p2 = (tmp as NSString).appendingPathComponent("qb_hs_\(tag)_b.png")
+        defer {
+            try? FileManager.default.removeItem(atPath: p1)
+            try? FileManager.default.removeItem(atPath: p2)
+        }
+        guard engine.captureRawVideoFrame(to: p1),
+              let f1 = HardsubDetector.decodeImageFile(at: p1) else { return nil }
+        try? await Task.sleep(nanoseconds: 360_000_000)
+        guard gen == loadGeneration, engine.isReady,
+              engine.captureRawVideoFrame(to: p2),
+              let f2 = HardsubDetector.decodeImageFile(at: p2) else { return nil }
+        return HardsubDetector.compareFramePair(f1, f2)
+    }
+
+    @MainActor
+    private func confirmDetectedHardsub(generation gen: Int, fid: String) {
+        guard gen == loadGeneration, !userManualSubOverride else { return }
+        detectedHardsub = true
+        UserDefaults.standard.set("1", forKey: "qb_hardsub_\(fid)")
+        if externalSubIsAutoOnline {
+            activeExternalSubPath = ""
+            activeOnlineSubUrl = ""
+            activeCloudSubFid = ""
+            externalSubIsAutoOnline = false
+            subEnabled = false
+            engine.setSubTrack(0)
+            engine.setSubVisible(false)
+            engine.removeExternalSubtitles()
+            tracks = engine.getTracks()
+            showPlayerToast("检测到视频内嵌硬字幕，已自动关闭重叠的在线字幕")
+        }
+    }
+
+    @MainActor
+    private func detachAutoOnlineOnCaptureFailure(generation gen: Int) {
+        guard gen == loadGeneration, !userManualSubOverride else { return }
+        if externalSubIsAutoOnline {
+            activeExternalSubPath = ""
+            activeOnlineSubUrl = ""
+            activeCloudSubFid = ""
+            externalSubIsAutoOnline = false
+            subEnabled = false
+            engine.setSubTrack(0)
+            engine.setSubVisible(false)
+            engine.removeExternalSubtitles()
+            tracks = engine.getTracks()
+            showPlayerToast("当前画面无法检测硬字幕，已取消自动在线字幕以避免重叠，可在字幕菜单手动选择")
+        }
+    }
+
+    @MainActor
+    private func runHardsubGuard(generation gen: Int, fid: String, attachedPath: String) {
+        guard !hardsubGuardRunning, !fid.isEmpty else { return }
+        hardsubGuardRunning = true
+        Task {
+            defer { Task { @MainActor in hardsubGuardRunning = false } }
+            let probeTimes = OnlineSubtitleService.extractDialogueProbeTimes(from: attachedPath)
+            var samples = 0
+            var captureFailures = 0
+            var firstFullFrame: HardsubPairResult?
+            var firstFullFrameSec: Double = -1
+
+            while gen == loadGeneration && samples < 6 && !userManualSubOverride && externalSubIsAutoOnline {
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                guard gen == loadGeneration, !userManualSubOverride, externalSubIsAutoOnline else { return }
+                guard engine.isReady, !engine.getPaused(), engine.getDuration() > 0 else { continue }
+                let pos = engine.getTimePos()
+                if pos < 8.0 { continue }
+                if let nextProbe = probeTimes.first(where: { ($0 - pos) > 0.3 && ($0 - pos) <= 2.2 }) {
+                    try? await Task.sleep(nanoseconds: UInt64((nextProbe - pos) * 1_000_000_000))
+                }
+                guard gen == loadGeneration, !userManualSubOverride, externalSubIsAutoOnline, !engine.getPaused() else { continue }
+                samples += 1
+                guard let pair = await captureAndAnalyzePair(generation: gen, tag: "\(gen)_\(samples)") else {
+                    guard gen == loadGeneration, !userManualSubOverride, externalSubIsAutoOnline else { return }
+                    captureFailures += 1
+                    if captureFailures >= 2 {
+                        detachAutoOnlineOnCaptureFailure(generation: gen)
+                        return
+                    }
+                    continue
+                }
+                captureFailures = 0
+                if pair.confirmedLetterbox {
+                    confirmDetectedHardsub(generation: gen, fid: fid)
+                    return
+                }
+                if pair.hasFullFrameCandidate {
+                    let nowPos = engine.getTimePos()
+                    if firstFullFrame == nil {
+                        firstFullFrame = pair
+                        firstFullFrameSec = nowPos
+                    } else if abs(nowPos - firstFullFrameSec) >= 2.5 &&
+                        HardsubDetector.hasSubtitleChangedBetween(firstFullFrame, pair) {
+                        confirmDetectedHardsub(generation: gen, fid: fid)
+                        return
+                    }
+                }
+            }
+            if gen == loadGeneration && samples >= 6 && !detectedHardsub && !userManualSubOverride {
+                let k = "qb_hardsub_\(fid)"
+                if UserDefaults.standard.string(forKey: k) == nil {
+                    UserDefaults.standard.set("0", forKey: k)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func ensureOnlineSubtitleFallback(generation gen: Int, autoAttach: Bool, forceRefresh: Bool = false) async {
+        for _ in 0..<24 {
+            guard gen == loadGeneration else { return }
+            if engine.getDuration() > 0 && engine.getInt64("video-params/w") > 0 { break }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        guard gen == loadGeneration else { return }
+
+        let vidDur = engine.getDuration()
+        let hsKey = "qb_hardsub_\(currentFile.fid)"
+        let cachedHs = UserDefaults.standard.string(forKey: hsKey) ?? ""
+        if autoAttach && !userManualSubOverride {
+            if cachedHs == "1" {
+                detectedHardsub = true
+                subEnabled = false
+                return
+            }
+            if HardsubDetector.hasExplicitHardsubFilename(currentFile.name) && cachedHs != "0" {
+                detectedHardsub = true
+                UserDefaults.standard.set("1", forKey: hsKey)
+                subEnabled = false
+                showPlayerToast("检测到内嵌硬字幕片源，已跳过在线字幕")
+                return
+            }
+        }
+
+        if (!onlineSubSearched || forceRefresh) && !onlineSubSearching {
+            onlineSubSearching = true
+            let itemSnap = currentItem
+            let fileSnap = currentFile
+            let n115Snap = app.net115
+            let found = await OnlineSubtitleService.search(item: itemSnap, file: fileSnap, net115: n115Snap, videoDurationSec: vidDur)
+            onlineSubSearching = false
+            guard gen == loadGeneration else { return }
+            onlineSubs = found
+            onlineSubSearched = true
+        }
+        if autoAttach && gen == loadGeneration && subEnabled && !userManualSubOverride && !detectedHardsub && activeExternalSubPath.isEmpty && !onlineSubs.isEmpty {
+            if cachedHs != "0" && engine.getTimePos() > 6.0 && !engine.getPaused() {
+                let prePair = await captureAndAnalyzePair(generation: gen, tag: "pre_\(gen)")
+                guard canAttachSubtitle(gen), !detectedHardsub else { return }
+                guard let validPre = prePair else {
+                    subEnabled = false
+                    showPlayerToast("当前画面无法检测硬字幕，已暂不自动挂载在线字幕，可在字幕菜单手动选择")
+                    return
+                }
+                if validPre.confirmedLetterbox {
+                    detectedHardsub = true
+                    UserDefaults.standard.set("1", forKey: hsKey)
+                    subEnabled = false
+                    showPlayerToast("检测到视频内嵌硬字幕，已跳过在线字幕")
+                    return
+                }
+            }
+            for cand in onlineSubs.prefix(3) {
+                guard gen == loadGeneration && subEnabled && !userManualSubOverride && activeExternalSubPath.isEmpty else { break }
+                if let localUrl = await OnlineSubtitleService.downloadToLocal(store: app.store, sub: cand, videoDurationSec: vidDur) {
+                    guard canAttachSubtitle(gen), !detectedHardsub else { return }
+                    activeExternalSubPath = localUrl.path
+                    activeOnlineSubUrl = cand.url
+                    activeCloudSubFid = ""
+                    externalSubIsAutoOnline = true
+                    engine.removeExternalSubtitles()
+                    engine.addSubtitle(localPath: localUrl.path, select: true)
+                    configureSelectedSubtitle(external: true)
+                    tracks = engine.getTracks()
+                    let cleanName = (cand.name as NSString).deletingPathExtension
+                    showPlayerToast("已自动匹配在线字幕：\(cleanName)")
+                    if cachedHs != "0" {
+                        runHardsubGuard(generation: gen, fid: currentFile.fid, attachedPath: localUrl.path)
+                    }
+                    break
+                }
+            }
         }
     }
 
@@ -1476,28 +1960,12 @@ struct PlayerView: View {
     }
 
     private func pickBestSubtitle(for file: MediaFile) -> SubtitleTrack? {
-        guard !cloudSubs.isEmpty else { return nil }
-        if let ep = file.episode {
-            let pattern = "(?:[Ee][Pp]?0?\(ep)\\b|第\\s*0?\(ep)\\s*[集话話])"
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                if let hit = cloudSubs.first(where: { s in
-                    let ns = s.name as NSString
-                    return regex.firstMatch(in: s.name, range: NSRange(location: 0, length: ns.length)) != nil
-                }) {
-                    return hit
-                }
-            }
-        }
-        let stem = (file.name as NSString).deletingPathExtension.lowercased()
-        let prefix = String(stem.prefix(18))
-        if prefix.count >= 4, let hit = cloudSubs.first(where: { $0.name.lowercased().hasPrefix(prefix) }) {
-            return hit
-        }
-        return cloudSubs.first(where: { $0.isDefault }) ?? cloudSubs.first
+        MediaParser.pickBestSubtitleForFile(cloudSubs, file: file, isTv: currentItem.kind == "tv")
     }
 
     @MainActor
-    private func attachCloudSubtitle(_ sub: SubtitleTrack, generation gen: Int, silent: Bool) async {
+    private func attachCloudSubtitle(_ sub: SubtitleTrack, generation gen: Int, silent: Bool, manualRevision: Int? = nil) async {
+        guard canAttachSubtitle(gen, manualRevision: manualRevision) else { return }
         do {
             let localUrl: URL
             if sub.provider.lowercased() == "115" {
@@ -1505,26 +1973,39 @@ struct PlayerView: View {
             } else {
                 localUrl = try await app.quark.downloadSubtitleToLocal(sub)
             }
-            guard gen == loadGeneration else { return }
-            activeExternalSubPath = localUrl.path
-            activeCloudSubFid = sub.fid
-            subEnabled = true
-
             for _ in 0..<40 {
-                guard gen == loadGeneration else { return }
+                guard canAttachSubtitle(gen, manualRevision: manualRevision) else { return }
                 if engine.getDuration() > 0 && engine.getInt64("video-params/w") > 0 { break }
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
-            guard gen == loadGeneration else { return }
+            guard canAttachSubtitle(gen, manualRevision: manualRevision) else { return }
+            if manualRevision != nil {
+                UserDefaults.standard.removeObject(forKey: "qb_hardsub_\(currentFile.fid)")
+            }
+            externalSubIsAutoOnline = false
+            activeExternalSubPath = localUrl.path
+            activeCloudSubFid = sub.fid
+            activeOnlineSubUrl = ""
+            subEnabled = true
 
+            engine.removeExternalSubtitles()
             engine.addSubtitle(localPath: localUrl.path, select: true)
-            engine.setSubScale(subScale)
-            engine.setSubDelay(subDelay)
+            configureSelectedSubtitle(external: true)
             tracks = engine.getTracks()
             let cleanName = (sub.name as NSString).deletingPathExtension
             showPlayerToast(silent ? "已加载字幕：\(cleanName)" : "已切换字幕：\(cleanName)")
         } catch {
+            guard canAttachSubtitle(gen, manualRevision: manualRevision) else { return }
             if !silent { showPlayerToast("字幕加载失败：\(error.localizedDescription)") }
+        }
+    }
+
+    @MainActor
+    private func restoreAudio(_ key: String, from available: [MpvTrackInfo]) {
+        if !key.isEmpty, let match = available.first(where: { "\($0.lang)|\($0.title)" == key }) {
+            if !match.selected { engine.setAudioTrack(match.id) }
+        } else if let first = available.first, !available.contains(where: { $0.selected }) {
+            engine.setAudioTrack(first.id)
         }
     }
 
@@ -1540,8 +2021,14 @@ struct PlayerView: View {
         let preTracks = engine.getTracks()
         let activeAudio = preTracks.first(where: { $0.type == "audio" && $0.selected })
         let activeEmbSub = preTracks.first(where: { $0.type == "sub" && $0.selected && !$0.external })
-        let keepAudioKey = activeAudio.map { "\($0.lang)|\($0.title)" } ?? ""
+        let keepAudioKey: String
+        if let activeAudio = activeAudio, (!activeAudio.lang.isEmpty || !activeAudio.title.isEmpty) {
+            keepAudioKey = "\(activeAudio.lang)|\(activeAudio.title)"
+        } else {
+            keepAudioKey = ""
+        }
         let keepEmbSubKey = (activeExternalSubPath.isEmpty ? activeEmbSub.map { "\($0.lang)|\($0.title)" } : nil) ?? ""
+        let wasAutoOnline = externalSubIsAutoOnline && !userManualSubOverride
 
         currentVariant = target
         app.store.savePref("quality", target.resolution)
@@ -1549,6 +2036,9 @@ struct PlayerView: View {
 
         loadGeneration += 1
         let gen = loadGeneration
+        let subRevision = subtitleRevision
+        let savedAudioRevision = audioRevision
+        pendingAudioKey = nil
         let needReattachSub = !activeExternalSubPath.isEmpty
         let subPathCopy = activeExternalSubPath
         let subOnCopy = subEnabled
@@ -1570,52 +2060,71 @@ struct PlayerView: View {
                     }
                 }
 
-                guard let activeVar = currentVariant else { return }
+                guard gen == loadGeneration, let activeVar = currentVariant else { return }
                 applyHeaders(for: activeVar, is115: is115)
                 let targetUrl = resolvePlayableUrl(for: activeVar, is115: is115)
                 engine.loadMedia(url: targetUrl, startSeconds: keepTime)
                 if wasPaused { engine.setPaused(true) }
 
-                for _ in 0..<40 {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                for idx in 0..<64 {
                     guard gen == loadGeneration else { return }
                     try? await Task.sleep(nanoseconds: 250_000_000)
-                    if engine.getString("path") == targetUrl && engine.getDuration() > 0 && engine.getInt64("video-params/w") > 0 {
+                    if (engine.getString("path") == targetUrl || idx >= 4) && engine.getDuration() > 0 && engine.getInt64("video-params/w") > 0 {
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                        guard gen == loadGeneration else { return }
                         engine.setSpeed(speed)
-                        if !subOnCopy {
+                        if savedAudioRevision == audioRevision {
+                            restoreAudio(keepAudioKey, from: engine.getTracks().filter { $0.type == "audio" })
+                            pendingAudioKey = keepAudioKey
+                            audioRecheckAt = JsonHelper.nowMs() + 1200
+                        }
+                        guard subRevision == subtitleRevision else {
+                            tracks = engine.getTracks()
+                            loadingText = ""
+                            break
+                        }
+                        let postSubs = engine.getTracks().filter { $0.type == "sub" && !$0.external }
+                        if !subOnCopy && (userManualSubOverride || postSubs.isEmpty) {
                             engine.setSubTrack(0)
                             engine.setSubVisible(false)
+                        } else if !postSubs.isEmpty && (!subOnCopy || wasAutoOnline || subPathCopy.isEmpty) {
+                            if !subOnCopy && detectedHardsub {
+                                engine.setSubTrack(0)
+                                engine.setSubVisible(false)
+                            } else {
+                                subEnabled = true
+                                activeExternalSubPath = ""
+                                activeOnlineSubUrl = ""
+                                externalSubIsAutoOnline = false
+                                engine.removeExternalSubtitles()
+                                if !keepEmbSubKey.isEmpty,
+                                   let matchSub = postSubs.first(where: { "\($0.lang)|\($0.title)" == keepEmbSubKey }) {
+                                    engine.setSubTrack(matchSub.id)
+                                    configureSelectedSubtitle(external: false)
+                                } else if let autoSub = postSubs.first(where: { isChineseSubTrack($0) }) ?? postSubs.first {
+                                    engine.setSubTrack(autoSub.id)
+                                    configureSelectedSubtitle(external: false)
+                                }
+                            }
                         } else if needReattachSub {
+                            engine.removeExternalSubtitles()
                             engine.addSubtitle(localPath: subPathCopy, select: true)
-                            engine.setSubScale(subScale)
-                            engine.setSubDelay(subDelay)
-                        } else {
-                            let postSubs = engine.getTracks().filter { $0.type == "sub" && !$0.external }
-                            if !keepEmbSubKey.isEmpty,
-                               let matchSub = postSubs.first(where: { "\($0.lang)|\($0.title)" == keepEmbSubKey }) {
-                                engine.setSubTrack(matchSub.id)
-                                engine.setSubScale(subScale)
-                                engine.setSubDelay(subDelay)
-                            } else if let autoSub = postSubs.first(where: { isChineseSubTrack($0) }) ?? postSubs.first {
-                                engine.setSubTrack(autoSub.id)
-                                engine.setSubVisible(true)
-                                engine.setSubScale(subScale)
-                                engine.setSubDelay(subDelay)
-                            }
+                            configureSelectedSubtitle(external: true)
+                        } else if let defSub = pickBestSubtitle(for: currentFile) {
+                            await attachCloudSubtitle(defSub, generation: gen, silent: true)
+                        } else if !detectedHardsub {
+                            await ensureOnlineSubtitleFallback(generation: gen, autoAttach: true)
                         }
 
-                        if !keepAudioKey.isEmpty {
-                            let postAudios = engine.getTracks().filter { $0.type == "audio" }
-                            if let matchAud = postAudios.first(where: { "\($0.lang)|\($0.title)" == keepAudioKey }), !matchAud.selected {
-                                engine.setAudioTrack(matchAud.id)
-                            }
-                        }
-
+                        guard gen == loadGeneration else { return }
                         tracks = engine.getTracks()
                         loadingText = ""
                         break
                     }
                 }
 
+                guard gen == loadGeneration else { return }
                 showPlayerToast("已切换至 \(activeVar.displayLabel)" + (activeVar.height > 0 ? " (\(activeVar.height)p)" : ""))
             } catch {
                 guard gen == loadGeneration else { return }
@@ -1646,9 +2155,12 @@ struct PlayerView: View {
     private func handleDroppedSubtitle(providers: [NSItemProvider]) -> Bool {
         for provider in providers {
             if provider.canLoadObject(ofClass: URL.self) {
+                let gen = loadGeneration
+                let revision = subtitleRevision
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
                     guard let url = url, MediaParser.isSubtitle(url.lastPathComponent) else { return }
                     Task { @MainActor in
+                        guard gen == loadGeneration, revision == subtitleRevision else { return }
                         self.loadLocalSubtitle(url: url)
                     }
                 }
@@ -1663,12 +2175,17 @@ struct PlayerView: View {
         do {
             let data = try Data(contentsOf: url)
             let saved = app.store.saveSubtitleUtf8(fid: "local:\(url.path)", fileName: url.lastPathComponent, rawData: data)
+            subtitleRevision += 1
+            userManualSubOverride = true
+            externalSubIsAutoOnline = false
+            UserDefaults.standard.removeObject(forKey: "qb_hardsub_\(currentFile.fid)")
             activeExternalSubPath = saved.path
             activeCloudSubFid = ""
+            activeOnlineSubUrl = ""
             subEnabled = true
+            engine.removeExternalSubtitles()
             engine.addSubtitle(localPath: saved.path, select: true)
-            engine.setSubScale(subScale)
-            engine.setSubDelay(subDelay)
+            configureSelectedSubtitle(external: true)
             tracks = engine.getTracks()
             showPlayerToast("已加载本地字幕：\(url.lastPathComponent)")
         } catch {
@@ -1691,6 +2208,14 @@ struct PlayerView: View {
         isPaused = paused
         isBuffering = buf
         tracks = engine.getTracks()
+        if let key = pendingAudioKey, JsonHelper.nowMs() >= audioRecheckAt {
+            let available = audioTracks
+            let matched = !key.isEmpty && available.contains { "\($0.lang)|\($0.title)" == key }
+            if !available.isEmpty && (key.isEmpty || matched || JsonHelper.nowMs() >= audioRecheckAt + 4000) {
+                pendingAudioKey = nil
+                restoreAudio(key, from: available)
+            }
+        }
         clockText = Self.currentClock()
         if statsVisible {
             statsPollCount += 1
@@ -1757,6 +2282,8 @@ struct PlayerView: View {
         if let win = NSApp.keyWindow, win.styleMask.contains(.fullScreen) {
             win.toggleFullScreen(nil)
         }
+        loadGeneration += 1
+        releaseProxyStream()
         engine.stopPlayback()
         app.closePlayer()
     }

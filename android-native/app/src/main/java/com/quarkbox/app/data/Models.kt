@@ -86,7 +86,13 @@ data class AppConfig(
     val autoMatch: Boolean = true,
     val smartIntentFilter: Boolean = true,
     val preferOriginalStream: Boolean = false,
-    val lastScanAt: Long = 0L
+    val lastScanAt: Long = 0L,
+    val tmdbApiKey: String = "",
+    val tmdbApiBase: String = "https://api.tmdb.org/3",
+    val tmdbImageBase: String = "https://image.tmdb.org/t/p/w500",
+    val preferTmdbScraper: Boolean = true,
+    val autoCloudSync: Boolean = true,
+    val lastCloudSyncAt: Long = 0L
 )
 
 data class MediaQuality(
@@ -173,6 +179,7 @@ data class MediaFile(
 data class SubtitleTrack(
     val fid: String = "",
     val name: String = "",
+    val path: String = "",
     val ext: String = "srt",
     val isDefault: Boolean = false,
     val localPath: String = "",
@@ -182,6 +189,7 @@ data class SubtitleTrack(
     fun toJson(): JSONObject = JSONObject().apply {
         put("fid", fid)
         put("name", name)
+        if (path.isNotBlank()) put("path", path)
         put("ext", ext)
         put("isDefault", isDefault)
         put("localPath", localPath)
@@ -193,6 +201,7 @@ data class SubtitleTrack(
         fun fromJson(o: JSONObject): SubtitleTrack = SubtitleTrack(
             fid = o.optString("fid", ""),
             name = o.optString("name", ""),
+            path = o.optString("path", ""),
             ext = o.optString("ext", "srt"),
             isDefault = o.optBoolean("isDefault", false),
             localPath = o.optString("localPath", ""),
@@ -220,7 +229,8 @@ data class MediaMeta(
     val durations: List<String> = emptyList(),
     val episodesCount: Int = 0,
     val detailLoaded: Boolean = false,
-    val source: String = ""
+    val source: String = "",
+    val collectionName: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("doubanId", doubanId)
@@ -241,6 +251,7 @@ data class MediaMeta(
         put("episodesCount", episodesCount)
         put("detailLoaded", detailLoaded)
         put("source", source)
+        if (collectionName.isNotBlank()) put("collectionName", collectionName)
     }
 
     companion object {
@@ -264,7 +275,8 @@ data class MediaMeta(
                 durations = o.optJSONArray("durations").toStringList(),
                 episodesCount = o.optInt("episodesCount", 0),
                 detailLoaded = o.optBoolean("detailLoaded", false),
-                source = o.optString("source", "")
+                source = o.optString("source", ""),
+                collectionName = o.optString("collectionName", "")
             )
         }
     }
@@ -414,6 +426,35 @@ data class MediaItem(
     }
 }
 
+data class MovieCollection(
+    val id: String,
+    val title: String,
+    val items: List<MediaItem>
+) {
+    val coverItem: MediaItem?
+        get() = items.firstOrNull { it.coverLocal.isNotBlank() || it.coverRemote.isNotBlank() } ?: items.firstOrNull()
+
+    val bestRating: Double
+        get() = items.maxOfOrNull { it.rating } ?: 0.0
+
+    val yearSpan: String
+        get() {
+            val years = items.mapNotNull { it.year ?: it.meta?.year }.filter { it > 1800 }
+            if (years.isEmpty()) return "${items.size} 部影片"
+            val minY = years.min()
+            val maxY = years.max()
+            return if (minY == maxY) "$minY · ${items.size} 部" else "$minY–$maxY · ${items.size} 部"
+        }
+}
+
+data class LibraryDisplayEntry(
+    val item: MediaItem? = null,
+    val collection: MovieCollection? = null
+) {
+    val isCollection: Boolean get() = collection != null
+    val key: String get() = collection?.id ?: ("item:${item?.id.orEmpty()}")
+}
+
 data class WatchProgress(
     val itemId: String,
     val fid: String,
@@ -452,33 +493,54 @@ data class WatchProgress(
 data class PlayerPrefs(
     val preferredResolution: String = "auto", // auto | 4k | 2k | super | high | normal | low | original
     val subtitleSizeSp: Float = 18f,          // 14, 18, 22, 26
-    val subtitleBgOpacity: Float = 0.55f,
+    val subtitleBgOpacity: Float = 0f,
     val autoPlayNext: Boolean = true,
     val defaultSpeed: Float = 1.0f,
     val autoLandscapeOnPhone: Boolean = true,
-    val tvModeOverride: Boolean = false
+    val tvModeOverride: Boolean = false,
+    val externalPlayerPackage: String = "",
+    val preferSoftwareAudio: Boolean = true,
+    val audioPassthrough: Boolean = false,
+    val stereoDownmix: Boolean = false,
+    val subtitleOffsetXFrac: Float = 0f,
+    val subtitleOffsetYFrac: Float = 0f
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("preferredResolution", preferredResolution)
         put("subtitleSizeSp", subtitleSizeSp.toDouble())
         put("subtitleBgOpacity", subtitleBgOpacity.toDouble())
+        put("subtitleOffsetXFrac", clampOffsetX(subtitleOffsetXFrac).toDouble())
+        put("subtitleOffsetYFrac", clampOffsetY(subtitleOffsetYFrac).toDouble())
         put("autoPlayNext", autoPlayNext)
         put("defaultSpeed", defaultSpeed.toDouble())
         put("autoLandscapeOnPhone", autoLandscapeOnPhone)
         put("tvModeOverride", tvModeOverride)
+        put("preferSoftwareAudio", preferSoftwareAudio)
+        put("audioPassthrough", audioPassthrough)
+        put("stereoDownmix", stereoDownmix)
+        if (externalPlayerPackage.isNotBlank()) put("externalPlayerPackage", externalPlayerPackage)
     }
 
     companion object {
+        private fun clampOffsetX(value: Float) = if (value.isNaN()) 0f else value.coerceIn(-0.40f, 0.40f)
+        private fun clampOffsetY(value: Float) = if (value.isNaN()) 0f else value.coerceIn(-0.72f, 0.15f)
+
         fun fromJson(o: JSONObject?): PlayerPrefs {
             if (o == null) return PlayerPrefs()
             return PlayerPrefs(
                 preferredResolution = o.optString("preferredResolution", "auto"),
                 subtitleSizeSp = o.optDouble("subtitleSizeSp", 18.0).toFloat(),
-                subtitleBgOpacity = o.optDouble("subtitleBgOpacity", 0.55).toFloat(),
+                subtitleBgOpacity = o.optDouble("subtitleBgOpacity", 0.0).toFloat(),
+                subtitleOffsetXFrac = clampOffsetX(o.optDouble("subtitleOffsetXFrac", 0.0).toFloat()),
+                subtitleOffsetYFrac = clampOffsetY(o.optDouble("subtitleOffsetYFrac", 0.0).toFloat()),
                 autoPlayNext = o.optBoolean("autoPlayNext", true),
                 defaultSpeed = o.optDouble("defaultSpeed", 1.0).toFloat(),
                 autoLandscapeOnPhone = o.optBoolean("autoLandscapeOnPhone", true),
-                tvModeOverride = o.optBoolean("tvModeOverride", false)
+                tvModeOverride = o.optBoolean("tvModeOverride", false),
+                externalPlayerPackage = o.optString("externalPlayerPackage", ""),
+                preferSoftwareAudio = o.optBoolean("preferSoftwareAudio", true),
+                audioPassthrough = o.optBoolean("audioPassthrough", false),
+                stereoDownmix = o.optBoolean("stereoDownmix", false)
             )
         }
     }
@@ -572,7 +634,8 @@ data class MetaSearchResult(
     val actors: List<String> = emptyList(),
     val durations: List<String> = emptyList(),
     val episodesCount: Int = 0,
-    val source: String = ""
+    val source: String = "",
+    val collectionName: String = ""
 )
 
 data class ScanProgressState(

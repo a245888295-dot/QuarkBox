@@ -1,14 +1,23 @@
 package com.quarkbox.app.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -20,19 +29,33 @@ import kotlin.math.roundToInt
 class MetadataService(private val store: AppStore) {
 
     private val http: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(18, TimeUnit.SECONDS)
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 48
+            maxRequestsPerHost = 12
+        })
+        .connectionPool(ConnectionPool(16, 60, TimeUnit.SECONDS))
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
-    @Volatile
-    private var doubanBlockedUntil: Long = 0L
+    private val doubanMutex = Mutex()
+    private var doubanInterval = 360L
+    @Volatile private var doubanBlockedUntil = 0L
+    private var lastDoubanAt = 0L
+    private val wmdbMutex = Mutex()
+    private var lastWmdbAt = 0L
 
-    @Volatile
-    private var lastDoubanAt: Long = 0L
+    private val searchMemo = ConcurrentHashMap<String, List<MetaSearchResult>>()
+    private val searchLocks = Array(256) { Mutex() }
+    @Volatile private var memoGeneration = 0L
 
-    @Volatile
-    private var lastWmdbAt: Long = 0L
+    fun clearSessionMemo() {
+        synchronized(searchMemo) {
+            memoGeneration++
+            searchMemo.clear()
+        }
+    }
 
     private val legitTrailingAcronyms = setOf(
         "FA", "TV", "HD", "4K", "2K", "3D", "SP", "OVA", "OAD", "OST", "EX", "DX", "GT", "GX", "II", "III", "IV", "VI", "AI", "VR", "AR", "VIP"
@@ -89,6 +112,14 @@ class MetadataService(private val store: AppStore) {
         return info.anchoredRegex.matches(normCand)
     }
 
+    fun expandChineseAlias(raw: String): String {
+        var t = raw
+        if (t.contains("复联")) t = t.replace("复联", "复仇者联盟")
+        if (t.contains("钢炼")) t = t.replace("钢炼", "钢之炼金术师")
+        if (t.contains("权游")) t = t.replace("权游", "权力的游戏")
+        return t
+    }
+
     fun buildQueryVariants(rawTitle: String, altTitle: String = ""): List<String> {
         val list = ArrayList<String>()
         val seen = HashSet<String>()
@@ -106,6 +137,8 @@ class MetadataService(private val store: AppStore) {
         clean = MediaParser.collapseSpacedCjk(Regex("""\s{2,}""").replace(clean, " ").trim())
 
         extractMaskedCjk(clean)?.let { add(it.demaskedQuery) }
+        val expanded = expandChineseAlias(clean)
+        if (expanded != clean) add(expanded)
         add(clean)
 
         Regex("""^([\u4e00-\u9fa5][\u4e00-\u9fa5\d：:·\-\s]{1,32})\s+[A-Za-z]""").find(clean)?.let {
@@ -113,7 +146,10 @@ class MetadataService(private val store: AppStore) {
         }
         val colonIdx = clean.indexOfAny(charArrayOf(':', '：'))
         if (colonIdx > 1) {
+            val expColon = expanded.indexOfAny(charArrayOf(':', '：'))
+            if (expColon > 1) add(expanded.substring(0, expColon))
             add(clean.substring(0, colonIdx))
+            add(expanded.replace(':', ' ').replace('：', ' '))
             add(clean.replace(':', ' ').replace('：', ' '))
         }
         if (altTitle.isNotBlank()) add(altTitle)
@@ -131,6 +167,31 @@ class MetadataService(private val store: AppStore) {
     }
 
     suspend fun search(query: String, altTitle: String = ""): List<MetaSearchResult> = withContext(Dispatchers.IO) {
+        val cfg = store.config
+        val tmdbKey = cfg.tmdbApiKey.trim()
+        val useTmdb = cfg.preferTmdbScraper && tmdbKey.isNotBlank()
+        fun normalized(s: String) = s.trim().lowercase().replace(Regex("""\s+"""), " ")
+        val key = listOf(useTmdb, normalized(query), normalized(altTitle),
+            if (useTmdb) cfg.tmdbApiBase else "", if (useTmdb) cfg.tmdbImageBase else ""
+        ).joinToString("\u0000")
+        val generation = memoGeneration
+        searchLocks[key.hashCode() and 255].withLock {
+            searchMemo[key]?.let { return@withLock it }
+            val results = searchVariants(query, altTitle, if (useTmdb) tmdbKey else "", cfg.tmdbApiBase, cfg.tmdbImageBase)
+            synchronized(searchMemo) {
+                if (generation == memoGeneration && results.isNotEmpty() && System.currentTimeMillis() > doubanBlockedUntil) {
+                    if (searchMemo.size >= 500) searchMemo.clear()
+                    searchMemo[key] = results
+                }
+            }
+            results
+        }
+    }
+
+    private suspend fun searchVariants(
+        query: String, altTitle: String, tmdbKey: String, apiBase: String, imageBase: String
+    ): List<MetaSearchResult> {
+        val useTmdb = tmdbKey.isNotEmpty()
         val variants = buildQueryVariants(query, altTitle)
         val collected = ArrayList<MetaSearchResult>()
         val seen = HashSet<String>()
@@ -142,38 +203,58 @@ class MetadataService(private val store: AppStore) {
             }
         }
 
+        fun hasStrongMatch() = collected.any { titleSimilarity(query, altTitle, it.title, it.originalTitle) >= 0.78 }
+
         for (q in variants) {
             val needCrossLangEnrich = !MediaParser.hasCjk(q) || altTitle.isNotBlank()
 
-            // Tier 1: Douban Rexxar
-            var douban = emptyList<MetaSearchResult>()
-            if (System.currentTimeMillis() > doubanBlockedUntil) {
-                douban = runCatching { searchDouban(q) }.getOrDefault(emptyList())
-                absorb(douban)
+            // Tier 0: TMDB CN Optimizer (v3 API Key / v4 Bearer JWT, zh-CN)
+            if (useTmdb) {
+                val tmdb = runCatching { searchTmdb(q, tmdbKey, apiBase, imageBase) }.getOrDefault(emptyList())
+                absorb(tmdb)
+                if (hasStrongMatch()) return collected
             }
 
-            // Tier 2: Maoyan (always fuse when cross-language or when Douban returned empty / weak lexical match)
-            val hasStrongDirect = collected.any { titleSimilarity(query, altTitle, it.title, it.originalTitle) >= 0.78 }
-            if (douban.isEmpty() || needCrossLangEnrich || !hasStrongDirect) {
-                val maoyan = runCatching { searchMaoyan(q) }.getOrDefault(emptyList())
-                absorb(maoyan)
+            // Start independent requests together, but preserve the original source order
+            // and admission rules, including ties between same-title candidates.
+            coroutineScope {
+                val rexxar = async { searchSource { searchDouban(q) } }
+                val suggest = async { searchSource { searchDoubanSuggest(q) } }
+                val maoyan = if (needCrossLangEnrich || !hasStrongMatch()) {
+                    async { searchSource { searchMaoyan(q) } }
+                } else null
+                val douban = rexxar.await()
+                absorb(douban)
+                if (douban.isEmpty() || needCrossLangEnrich || !hasStrongMatch()) {
+                    absorb(suggest.await())
+                }
+                if (douban.isEmpty() || needCrossLangEnrich || !hasStrongMatch()) {
+                    absorb(maoyan?.await() ?: searchSource { searchMaoyan(q) })
+                }
             }
 
             crossEnrichOriginalTitles(collected)
 
-            if (collected.any { titleSimilarity(query, altTitle, it.title, it.originalTitle) >= 0.78 }) {
-                return@withContext collected
-            }
+            if (hasStrongMatch()) return collected
 
-            // Tier 3: WMDB fallback when both Douban & Maoyan returned nothing
+            // Tier 3: WMDB fallback when earlier tiers returned nothing
             if (collected.isEmpty()) {
-                val wmdb = runCatching { searchWmdb(q) }.getOrDefault(emptyList())
+                val wmdb = searchSource { searchWmdb(q) }
                 absorb(wmdb)
                 crossEnrichOriginalTitles(collected)
             }
         }
-        collected
+        return collected
     }
+
+    private suspend inline fun searchSource(block: () -> List<MetaSearchResult>): List<MetaSearchResult> =
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
 
     private fun crossEnrichOriginalTitles(list: MutableList<MetaSearchResult>) {
         val origByTitleYear = HashMap<String, String>()
@@ -197,10 +278,32 @@ class MetadataService(private val store: AppStore) {
         }
     }
 
-    private suspend fun waitDoubanSlot() {
-        val wait = lastDoubanAt + 780L - System.currentTimeMillis()
-        if (wait > 0L) delay(wait)
-        lastDoubanAt = System.currentTimeMillis()
+    private suspend fun waitDoubanSlot(): Boolean {
+        while (true) {
+            val wait = doubanMutex.withLock {
+                val now = System.currentTimeMillis()
+                if (doubanBlockedUntil > now) return false
+                val remaining = lastDoubanAt + doubanInterval - now
+                if (remaining <= 0L) {
+                    lastDoubanAt = now
+                    return true
+                }
+                remaining
+            }
+            // Let in-flight responses change the cooldown while other callers wait.
+            delay(wait)
+        }
+    }
+
+    private suspend fun recordDoubanResponse(res: Response, retry: Boolean = false) = doubanMutex.withLock {
+        val now = System.currentTimeMillis()
+        if (res.code == 403 || res.code == 429) {
+            doubanInterval = 950L
+            doubanBlockedUntil = maxOf(doubanBlockedUntil, now + if (retry) 1500L else 20_000L)
+        } else if (res.isSuccessful && now >= doubanBlockedUntil) {
+            doubanInterval = 360L
+            doubanBlockedUntil = 0L
+        }
     }
 
     private fun upgradeDoubanPosterUrl(url: String): String {
@@ -208,10 +311,239 @@ class MetadataService(private val store: AppStore) {
         return Regex("""/h/\d+/""").replace(url, "/h/800/")
     }
 
+    /* ==================== TMDB CN Optimizer (Direct Connection) ==================== */
+
+    private fun isTmdbBearer(key: String): Boolean {
+        val t = key.trim()
+        return t.length > 48 || t.contains('.')
+    }
+
+    private fun cleanTmdbBase(base: String): String {
+        val t = base.trim().trimEnd('/')
+        return t.ifBlank { "https://api.tmdb.org/3" }
+    }
+
+    private fun buildTmdbImageUrl(posterPath: String, imageBase: String): String {
+        val p = posterPath.trim()
+        if (p.isEmpty()) return ""
+        if (p.startsWith("http://") || p.startsWith("https://")) return p
+        val cleanBase = imageBase.trim().trimEnd('/').ifBlank { "https://image.tmdb.org/t/p/w500" }
+        return if (p.startsWith("/")) "$cleanBase$p" else "$cleanBase/$p"
+    }
+
+    private fun buildTmdbRequest(url: String, apiKey: String): Request {
+        val sep = if (url.contains('?')) '&' else '?'
+        val finalUrl = if (!isTmdbBearer(apiKey)) "$url${sep}api_key=${enc(apiKey.trim())}" else url
+        val b = Request.Builder()
+            .url(finalUrl)
+            .header("User-Agent", QuarkClient.WEB_UA)
+            .header("Accept", "application/json")
+            .get()
+        if (isTmdbBearer(apiKey)) {
+            b.header("Authorization", "Bearer ${apiKey.trim()}")
+        }
+        return b.build()
+    }
+
+    suspend fun testTmdbConnection(apiKey: String, apiBase: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val key = apiKey.trim()
+        if (key.isEmpty()) return@withContext false to "请先填写 TMDB API Key 或 v4 Read Access Token"
+        val base = cleanTmdbBase(apiBase)
+        runCatching {
+            val req = buildTmdbRequest("$base/configuration", key)
+            http.newCall(req).execute().use { res ->
+                when {
+                    res.isSuccessful -> true to "连接成功（TMDB CN 优化直连可用）"
+                    res.code == 401 -> false to "鉴权失败（401）：请检查 API Key / Token 是否正确"
+                    else -> false to "连接异常（HTTP ${res.code}）"
+                }
+            }
+        }.getOrElse { e ->
+            false to "网络不可达：${e.message ?: "请检查网络或 API 反代地址"}"
+        }
+    }
+
+    private fun searchTmdb(query: String, apiKey: String, apiBase: String, imageBase: String): List<MetaSearchResult> {
+        val base = cleanTmdbBase(apiBase)
+        val url = "$base/search/multi?language=zh-CN&include_adult=false&query=${enc(query)}"
+        val req = buildTmdbRequest(url, apiKey)
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) return emptyList()
+            val json = JSONObject(res.body?.string().orEmpty())
+            val results = json.optJSONArray("results") ?: return emptyList()
+            val out = ArrayList<MetaSearchResult>()
+            for (i in 0 until results.length()) {
+                val it = results.optJSONObject(i) ?: continue
+                val mt = it.optString("media_type").lowercase()
+                if (mt != "movie" && mt != "tv") continue
+                val isTv = mt == "tv"
+                val numId = it.optLong("id", 0L)
+                if (numId <= 0L) continue
+                val title = (if (isTv) it.optString("name") else it.optString("title"))
+                    .ifBlank { it.optString("title").ifBlank { it.optString("name") } }.trim()
+                if (title.isEmpty()) continue
+                val orig = (if (isTv) it.optString("original_name") else it.optString("original_title")).trim()
+                val dateStr = if (isTv) it.optString("first_air_date") else it.optString("release_date")
+                val year = Regex("""^(\d{4})""").find(dateStr)?.groupValues?.get(1)?.toIntOrNull()
+                val img = buildTmdbImageUrl(it.optString("poster_path"), imageBase)
+                val rating = (it.optDouble("vote_average", 0.0) * 10.0).roundToInt() / 10.0
+                out.add(
+                    MetaSearchResult(
+                        id = if (isTv) "tmdb-tv-$numId" else "tmdb-movie-$numId",
+                        title = title,
+                        originalTitle = if (orig.equals(title, ignoreCase = true)) "" else orig,
+                        year = year,
+                        img = img,
+                        isTv = isTv,
+                        rating = rating,
+                        ratingCount = it.optInt("vote_count", 0),
+                        intro = it.optString("overview").trim(),
+                        source = "tmdb"
+                    )
+                )
+            }
+            return out
+        }
+    }
+
+    private suspend fun enrichTmdbDetail(r: MetaSearchResult): MetaSearchResult {
+        val cfg = store.config
+        val apiKey = cfg.tmdbApiKey.trim()
+        if (r.source != "tmdb" || apiKey.isEmpty()) return r
+        val m = Regex("""^tmdb-(tv|movie)-(\d+)$""").find(r.id) ?: return r
+        val endpoint = m.groupValues[1]
+        val numId = m.groupValues[2]
+        val base = cleanTmdbBase(cfg.tmdbApiBase)
+        return runCatching {
+            val req = buildTmdbRequest("$base/$endpoint/$numId?language=zh-CN&append_to_response=credits", apiKey)
+            http.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return@runCatching r
+                val d = JSONObject(res.body?.string().orEmpty())
+                val genres = buildList {
+                    val arr = d.optJSONArray("genres")
+                    if (arr != null) for (i in 0 until arr.length()) {
+                        val n = arr.optJSONObject(i)?.optString("name")?.trim().orEmpty()
+                        if (n.isNotEmpty()) add(n)
+                    }
+                }.ifEmpty { r.genres }
+
+                val countries = buildList {
+                    val arr = d.optJSONArray("production_countries")
+                    if (arr != null) for (i in 0 until arr.length()) {
+                        val n = arr.optJSONObject(i)?.optString("name")?.trim().orEmpty()
+                        if (n.isNotEmpty()) add(n)
+                    }
+                    if (isEmpty()) {
+                        val oc = d.optJSONArray("origin_country")
+                        if (oc != null) for (i in 0 until oc.length()) {
+                            val n = oc.optString(i).trim()
+                            if (n.isNotEmpty()) add(n)
+                        }
+                    }
+                }.ifEmpty { r.countries }
+
+                val credits = d.optJSONObject("credits")
+                val directors = buildList {
+                    val created = d.optJSONArray("created_by")
+                    if (created != null) for (i in 0 until created.length()) {
+                        val n = created.optJSONObject(i)?.optString("name")?.trim().orEmpty()
+                        if (n.isNotEmpty() && !contains(n)) add(n)
+                    }
+                    val crew = credits?.optJSONArray("crew")
+                    if (crew != null) for (i in 0 until crew.length()) {
+                        val c = crew.optJSONObject(i) ?: continue
+                        if (c.optString("job").equals("Director", ignoreCase = true)) {
+                            val n = c.optString("name").trim()
+                            if (n.isNotEmpty() && !contains(n)) add(n)
+                        }
+                    }
+                }.take(5).ifEmpty { r.directors }
+
+                val actors = buildList {
+                    val cast = credits?.optJSONArray("cast")
+                    if (cast != null) for (i in 0 until minOf(cast.length(), 8)) {
+                        val n = cast.optJSONObject(i)?.optString("name")?.trim().orEmpty()
+                        if (n.isNotEmpty()) add(n)
+                    }
+                }.ifEmpty { r.actors }
+
+                val durations = buildList {
+                    val rt = d.optInt("runtime", 0)
+                    if (rt > 0) add("${rt}分钟")
+                    else {
+                        val ert = d.optJSONArray("episode_run_time")
+                        val v = if (ert != null && ert.length() > 0) ert.optInt(0, 0) else 0
+                        if (v > 0) add("${v}分钟")
+                    }
+                }.ifEmpty { r.durations }
+
+                val colName = d.optJSONObject("belongs_to_collection")?.optString("name")?.trim().orEmpty()
+                val poster = buildTmdbImageUrl(d.optString("poster_path"), cfg.tmdbImageBase).ifBlank { r.img }
+                val eps = d.optInt("number_of_episodes", 0).let { if (it > 0) it else r.episodesCount }
+                val intro = d.optString("overview").trim().ifBlank { r.intro }
+                val orig = (if (r.isTv) d.optString("original_name") else d.optString("original_title")).trim().ifBlank { r.originalTitle }
+                r.copy(
+                    intro = intro,
+                    originalTitle = if (orig.equals(r.title, ignoreCase = true)) "" else orig,
+                    img = poster,
+                    genres = genres,
+                    countries = countries,
+                    directors = directors,
+                    actors = actors,
+                    durations = durations,
+                    episodesCount = eps,
+                    collectionName = colName.ifBlank { r.collectionName }
+                )
+            }
+        }.getOrDefault(r)
+    }
+
+    private suspend fun searchDoubanSuggest(query: String): List<MetaSearchResult> {
+        if (!waitDoubanSlot()) return emptyList()
+        val url = "https://movie.douban.com/j/subject_suggest?q=${enc(query)}"
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", QuarkClient.WEB_UA)
+            .header("Referer", "https://movie.douban.com/")
+            .header("Accept", "application/json")
+            .get()
+            .build()
+        http.newCall(req).execute().use { res ->
+            recordDoubanResponse(res)
+            if (!res.isSuccessful) return emptyList()
+            val body = res.body?.string().orEmpty().trim()
+            if (!body.startsWith("[")) return emptyList()
+            val arr = JSONArray(body)
+            val out = ArrayList<MetaSearchResult>()
+            for (i in 0 until arr.length()) {
+                val it = arr.optJSONObject(i) ?: continue
+                val type = it.optString("type").lowercase()
+                if (type != "movie" && type != "tv") continue
+                val id = it.optString("id").trim()
+                val title = it.optString("title").trim()
+                if (id.isEmpty() || title.isEmpty()) continue
+                val img = it.optString("img").trim().let { u -> if (isPlaceholderPosterUrl(u)) "" else u }
+                out.add(
+                    MetaSearchResult(
+                        id = id,
+                        title = title,
+                        originalTitle = it.optString("sub_title").trim(),
+                        year = it.optString("year").trim().toIntOrNull(),
+                        img = img,
+                        isTv = type == "tv",
+                        source = "douban"
+                    )
+                )
+            }
+            return out
+        }
+    }
+
     private suspend fun searchDouban(query: String): List<MetaSearchResult> {
         val url = "https://m.douban.com/rexxar/api/v2/search?q=${enc(query)}&count=12"
         for (attempt in 0..1) {
-            waitDoubanSlot()
+            if (attempt > 0) delay(1500L)
+            if (!waitDoubanSlot()) return emptyList()
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", QuarkClient.WEB_UA)
@@ -220,14 +552,8 @@ class MetadataService(private val store: AppStore) {
                 .get()
                 .build()
             http.newCall(req).execute().use { res ->
-                if (res.code == 403 || res.code == 429) {
-                    if (attempt == 0) {
-                        delay(1500L)
-                        return@use
-                    }
-                    doubanBlockedUntil = System.currentTimeMillis() + 20_000L
-                    return emptyList()
-                }
+                recordDoubanResponse(res, retry = attempt == 0)
+                if (res.code == 403 || res.code == 429) return@use
                 if (!res.isSuccessful) return emptyList()
                 val json = JSONObject(res.body?.string().orEmpty())
                 val items = json.optJSONObject("subjects")?.optJSONArray("items") ?: JSONArray()
@@ -265,9 +591,8 @@ class MetadataService(private val store: AppStore) {
 
     private suspend fun enrichDoubanDetail(r: MetaSearchResult): MetaSearchResult {
         if (r.source != "douban" || r.id.isBlank()) return r
-        if (System.currentTimeMillis() <= doubanBlockedUntil) return r
+        if (!waitDoubanSlot()) return r
         return runCatching {
-            waitDoubanSlot()
             val endpoint = if (r.isTv) "tv" else "movie"
             val url = "https://m.douban.com/rexxar/api/v2/$endpoint/${enc(r.id)}"
             val req = Request.Builder()
@@ -278,6 +603,7 @@ class MetadataService(private val store: AppStore) {
                 .get()
                 .build()
             http.newCall(req).execute().use { res ->
+                recordDoubanResponse(res)
                 if (!res.isSuccessful) return@runCatching r
                 val d = JSONObject(res.body?.string().orEmpty())
                 val intro = d.optString("intro").trim().ifBlank { r.intro }
@@ -383,9 +709,11 @@ class MetadataService(private val store: AppStore) {
     }
 
     private suspend fun searchWmdb(query: String): List<MetaSearchResult> {
-        val wait = lastWmdbAt + 3500L - System.currentTimeMillis()
-        if (wait > 0L) delay(wait)
-        lastWmdbAt = System.currentTimeMillis()
+        wmdbMutex.withLock {
+            val wait = lastWmdbAt + 3500L - System.currentTimeMillis()
+            if (wait > 0L) delay(wait)
+            lastWmdbAt = System.currentTimeMillis()
+        }
 
         val url = "https://api.wmdb.tv/api/v1/movie/search?q=${enc(query)}&limit=8"
         val req = Request.Builder()
@@ -449,9 +777,10 @@ class MetadataService(private val store: AppStore) {
     /* ==================== Strict Confidence Verification ==================== */
 
     fun titleSimilarity(localTitle: String, altTitle: String, candTitle: String, candOrig: String): Double {
-        val localVars = listOf(localTitle, altTitle)
-            .map { stripSeasonSuffix(it) }
+        val s1 = stripSeasonSuffix(localTitle)
+        val localVars = listOf(s1, expandChineseAlias(s1), stripSeasonSuffix(altTitle))
             .filter { it.isNotBlank() }
+            .distinct()
         val candVars = listOf(candTitle, candOrig)
             .map { stripSeasonSuffix(it) }
             .filter { it.isNotBlank() }
@@ -471,6 +800,12 @@ class MetadataService(private val store: AppStore) {
         val b = MediaParser.normalizeKey(bRaw)
         if (a.isEmpty() || b.isEmpty()) return 0.0
         if (a == b) return 1.0
+
+        val aShortAscii = a.length <= 5 && a.all { it in 'a'..'z' || it in '0'..'9' }
+        val bShortAscii = b.length <= 5 && b.all { it in 'a'..'z' || it in '0'..'9' }
+        if ((aShortAscii && MediaParser.hasCjk(b)) || (bShortAscii && MediaParser.hasCjk(a))) {
+            return 0.0
+        }
 
         if (a.contains(b) || b.contains(a)) {
             val ratio = minOf(a.length, b.length).toDouble() / maxOf(a.length, b.length).toDouble()
@@ -591,9 +926,10 @@ class MetadataService(private val store: AppStore) {
                 else -> -minOf(45, diff * 6)
             }
         }
-        if (c.img.isNotBlank()) sc += 6
+        if (c.img.isNotBlank() && !isPlaceholderPosterUrl(c.img)) sc += 6
         if (c.rating > 0) sc += 4
-        if (c.source == "douban") sc += 8
+        if (c.source == "tmdb") sc += if (store.config.preferTmdbScraper && store.config.tmdbApiKey.isNotBlank()) 10 else 6
+        else if (c.source == "douban") sc += 8
         return sc
     }
 
@@ -621,10 +957,35 @@ class MetadataService(private val store: AppStore) {
         var best: MetaSearchResult? = null
         var bestScore = Int.MIN_VALUE
         var bestSim = 0.0
+
+        val doubanEarliest = HashMap<String, Int>()
+        val maoyanLatest = HashMap<String, Int>()
+        for (r in results) {
+            val yr = r.year ?: continue
+            val k = "${MediaParser.normalizeKey(stripSeasonSuffix(r.title))}|${r.isTv}"
+            if (r.source == "douban") {
+                val prev = doubanEarliest[k]
+                if (prev == null || yr < prev) doubanEarliest[k] = yr
+            } else if (r.source == "maoyan") {
+                val prev = maoyanLatest[k]
+                if (prev == null || yr > prev) maoyanLatest[k] = yr
+            }
+        }
+
         for (c in results) {
             val ck = if (c.year != null) "${MediaParser.normalizeKey(stripSeasonSuffix(c.title))}:${c.year}" else ""
             val hasConsensus = ck.isNotEmpty() && ck in consensusKeys
-            val sc = scoreCandidate(item, c, hasConsensus)
+            var sc = scoreCandidate(item, c, hasConsensus)
+            if (item.year == null && c.year != null && sc > -100) {
+                val mk = "${MediaParser.normalizeKey(stripSeasonSuffix(c.title))}|${c.isTv}"
+                if (c.source == "douban") {
+                    val mMax = maoyanLatest[mk]
+                    if (mMax != null && mMax > c.year) sc += 25
+                } else if (c.source == "maoyan") {
+                    val dMin = doubanEarliest[mk]
+                    if (dMin != null && dMin < c.year) sc -= 25
+                }
+            }
             if (sc > bestScore) {
                 bestScore = sc
                 best = c
@@ -634,7 +995,7 @@ class MetadataService(private val store: AppStore) {
         return CandidatePick(best, bestScore, bestSim)
     }
 
-    suspend fun matchAndApply(item: MediaItem): MediaItem? {
+    suspend fun matchAndApply(item: MediaItem, fastBatchMode: Boolean = false): MediaItem? {
         val queryTitle = item.rawTitle.ifBlank { item.title }
         val results = search(queryTitle, item.altTitle).toMutableList()
         if (results.isEmpty() && item.altTitle.isNotBlank()) {
@@ -668,11 +1029,20 @@ class MetadataService(private val store: AppStore) {
         val chosen = pick.candidate ?: return null
         if (pick.score < 58 || pick.sim < 0.42) return null
 
-        val fallbackImg = chosen.img
-        val enriched = if (chosen.source == "douban" && chosen.intro.isBlank()) {
-            enrichDoubanDetail(chosen)
-        } else chosen
-        return applySearchResult(item, enriched, fallbackImg)
+        if (chosen.source == "tmdb") return withContext(Dispatchers.IO) {
+            coroutineScope {
+                val detail = async { enrichTmdbDetail(chosen) }
+                val cover = async { downloadCover(chosen.id, chosen.img) }
+                buildMatchedItem(item, detail.await(), chosen.img, cover.await())
+            }
+        }
+        val skipDetail = fastBatchMode && chosen.source == "douban" &&
+            chosen.title.isNotBlank() && (chosen.year != null || chosen.rating > 0.0) &&
+            chosen.img.isNotBlank() && !isPlaceholderPosterUrl(chosen.img) &&
+            (chosen.img.contains("/h/800/") || chosen.img.contains("/l/public/") ||
+                chosen.img.contains("/large/") || chosen.img.contains("/raw/"))
+        if (skipDetail) return buildMatchedItem(item, chosen, chosen.img)
+        return applySearchResult(item, chosen, chosen.img)
     }
 
     suspend fun applySearchResult(
@@ -680,16 +1050,27 @@ class MetadataService(private val store: AppStore) {
         result: MetaSearchResult,
         fallbackImg: String = ""
     ): MediaItem {
-        val enriched = if (result.source == "douban" && result.intro.isBlank()) {
-            enrichDoubanDetail(result)
-        } else result
-
-        var localCover = ""
-        if (enriched.img.isNotBlank()) {
-            localCover = downloadCover(enriched.id, enriched.img)
+        val enriched = when {
+            result.source == "tmdb" && (result.actors.isEmpty() || result.intro.isBlank() || result.collectionName.isBlank()) -> enrichTmdbDetail(result)
+            result.source == "douban" && result.intro.isBlank() -> enrichDoubanDetail(result)
+            else -> result
         }
-        if (localCover.isBlank() && fallbackImg.isNotBlank() && fallbackImg != enriched.img) {
-            localCover = downloadCover(enriched.id, fallbackImg)
+        return buildMatchedItem(item, enriched, fallbackImg)
+    }
+
+    private suspend fun buildMatchedItem(
+        item: MediaItem,
+        enriched: MetaSearchResult,
+        fallbackImg: String,
+        prefetchedCover: String = ""
+    ): MediaItem {
+        val primaryImg = enriched.img.takeUnless { isPlaceholderPosterUrl(it) }.orEmpty()
+        val cleanFallback = fallbackImg.takeUnless { isPlaceholderPosterUrl(it) }.orEmpty()
+        val localCover = when {
+            primaryImg.isBlank() || primaryImg == cleanFallback -> prefetchedCover
+            else -> downloadCover(enriched.id, primaryImg).ifBlank { prefetchedCover }
+        }.ifBlank {
+            downloadCover(enriched.id, cleanFallback)
         }
 
         val meta = MediaMeta(
@@ -703,14 +1084,15 @@ class MetadataService(private val store: AppStore) {
             genres = enriched.genres,
             countries = enriched.countries,
             intro = enriched.intro,
-            coverUrl = enriched.img,
+            coverUrl = primaryImg,
             coverLocal = localCover,
             directors = enriched.directors,
             actors = enriched.actors,
             durations = enriched.durations,
             episodesCount = enriched.episodesCount,
             detailLoaded = enriched.intro.isNotBlank(),
-            source = enriched.source
+            source = enriched.source,
+            collectionName = enriched.collectionName
         )
 
         val distinctSeasons = item.files.mapNotNull { it.season }.distinct().size
@@ -729,24 +1111,63 @@ class MetadataService(private val store: AppStore) {
             else -> "movie"
         }
 
+        val prevRemote = item.coverRemote.takeUnless { isPlaceholderPosterUrl(it) }.orEmpty()
         return item.copy(
             title = displayTitle,
             category = refinedCat,
             year = enriched.year ?: item.year,
             coverLocal = localCover.ifBlank { item.coverLocal },
-            coverRemote = enriched.img.ifBlank { item.coverRemote },
+            coverRemote = primaryImg.ifBlank { cleanFallback.ifBlank { prevRemote } },
             meta = meta,
             updatedAt = System.currentTimeMillis()
         )
     }
 
-    suspend fun downloadCover(id: String, url: String): String = withContext(Dispatchers.IO) {
-        if (url.isBlank()) return@withContext ""
-        val key = if (id.isBlank()) AppStore.sha1Short(url, 16) else Regex("""[^a-zA-Z0-9_-]""").replace(id, "")
-        val dest = File(store.coverDir, "$key.jpg")
-        if (dest.exists() && dest.length() > 2000L) return@withContext dest.absolutePath
+    internal fun canDownloadCoverOnly(item: MediaItem): Boolean {
+        val meta = item.meta ?: return false
+        val url = item.coverRemote
+        return !item.manualLocked && meta.title.isNotBlank() &&
+            (url.startsWith("https://", true) || url.startsWith("http://", true)) &&
+            !isPlaceholderPosterUrl(url) && !store.hasLocalCover(item) && isMetaConsistentWithLocal(item, meta)
+    }
 
-        runCatching {
+    suspend fun ensureCoverDownloaded(item: MediaItem): MediaItem? = withContext(Dispatchers.IO) {
+        val meta = item.meta ?: return@withContext null
+        if (!canDownloadCoverOnly(item)) return@withContext null
+        val local = downloadCover(meta.doubanId, item.coverRemote)
+        if (local.isBlank()) return@withContext null
+        item.copy(coverLocal = local, meta = meta.copy(coverLocal = local), updatedAt = System.currentTimeMillis())
+    }
+
+    suspend fun downloadCover(id: String, url: String): String = withContext(Dispatchers.IO) {
+        if (url.isBlank() || isPlaceholderPosterUrl(url)) return@withContext ""
+        val safeId = Regex("""[^a-zA-Z0-9_-]""").replace(id, "")
+        // TMDB detail can supply a different poster after the search image was cached.
+        val key = when {
+            safeId.isBlank() -> AppStore.sha1Short(url, 16)
+            safeId.startsWith("tmdb-") || safeId.startsWith("custom_") -> "${safeId}_${AppStore.sha1Short(url, 16)}"
+            else -> safeId
+        }
+        coverLocks[key.hashCode() and 255].withLock {
+            downloadCoverLocked(File(store.coverDir, "$key.jpg"), url)
+        }
+    }
+
+    private fun downloadCoverLocked(dest: File, url: String): String {
+        if (dest.exists()) {
+            if (dest.length() > 1500L) {
+                val head = runCatching {
+                    dest.inputStream().use { inp ->
+                        val buf = ByteArray(12)
+                        val n = inp.read(buf)
+                        if (n >= 4) buf.copyOf(n) else ByteArray(0)
+                    }
+                }.getOrNull()
+                if (head != null && isValidImageHeader(head)) return dest.absolutePath
+            }
+        }
+
+        return runCatching {
             val reqBuilder = Request.Builder()
                 .url(url)
                 .header("User-Agent", QuarkClient.WEB_UA)
@@ -758,12 +1179,54 @@ class MetadataService(private val store: AppStore) {
             http.newCall(reqBuilder.build()).execute().use { res ->
                 if (!res.isSuccessful) return@runCatching ""
                 val bytes = res.body?.bytes() ?: return@runCatching ""
-                if (bytes.size < 1500) return@runCatching ""
+                if (bytes.size <= 1500 || !isValidImageHeader(bytes)) return@runCatching ""
                 store.coverDir.mkdirs()
-                dest.writeBytes(bytes)
-                dest.absolutePath
+                val tmp = File.createTempFile("poster-", ".tmp", store.coverDir)
+                try {
+                    tmp.writeBytes(bytes)
+                    var ok = tmp.renameTo(dest)
+                    if (!ok && dest.exists()) {
+                        dest.delete()
+                        ok = tmp.renameTo(dest)
+                    }
+                    if (ok) dest.absolutePath else ""
+                } finally {
+                    tmp.delete()
+                }
             }
         }.getOrDefault("")
+    }
+
+    companion object {
+        private val coverLocks = Array(256) { Mutex() }
+
+        fun isPlaceholderPosterUrl(url: String): Boolean {
+            if (url.isBlank()) return false
+            val low = url.lowercase()
+            return low.contains("movie_default") ||
+                low.contains("tv_default") ||
+                low.contains("default_large") ||
+                low.contains("default_medium") ||
+                low.contains("subject_default")
+        }
+
+        fun isValidImageHeader(bytes: ByteArray): Boolean {
+            if (bytes.size < 4) return false
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            val b2 = bytes[2].toInt() and 0xFF
+            val b3 = bytes[3].toInt() and 0xFF
+            if (b0 == 0xFF && b1 == 0xD8) return true // JPEG
+            if (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) return true // PNG
+            if (bytes.size >= 12 &&
+                b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 &&
+                (bytes[8].toInt() and 0xFF) == 0x57 &&
+                (bytes[9].toInt() and 0xFF) == 0x45 &&
+                (bytes[10].toInt() and 0xFF) == 0x42 &&
+                (bytes[11].toInt() and 0xFF) == 0x50
+            ) return true // WebP
+            return false
+        }
     }
 
     private fun enc(v: String): String = URLEncoder.encode(v, "UTF-8")

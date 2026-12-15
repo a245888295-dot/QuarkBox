@@ -1,4 +1,4 @@
-# QuarkBox iOS / iPadOS 原生客户端（v2.0.0）
+# QuarkBox iOS / iPadOS 原生客户端（v2.1.0）
 
 纯原生 **SwiftUI + AVFoundation + Network.framework** 打造的 iPhone & iPad 零服务端私人影院客户端（iOS 16.0+），与 Windows / macOS / Android(TV) 保持 100% 核心能力同步。
 
@@ -12,7 +12,14 @@
   - 针对 MKV Remux / DTS-HD / 杜比视界 P7 等特殊封装，支持在详情页或播放页一键唤起 **Infuse / VidHub / SenPlayer / VLC / nPlayer**（自动经由本地加速代理注入 Cookie 与客户端 UA）。
 - **iPhone + iPad 自适应影院界面**：iPhone 底部黑曜石标签栏，iPad 自动切换侧边栏 + 多列海报墙 + 双栏详情页。
 
-## 在 macOS + Xcode 上构建与安装
+## 直接安装 `.ipa`（推荐）
+
+从 [GitHub Releases](https://github.com/hongyanmo/QuarkBox/releases) 下载 `QuarkBox-iOS-Native-v<版本号>.ipa`：
+
+- **巨魔 TrollStore**：空投或保存到「文件」后直接用 TrollStore 永久安装，无需 7 天续签；
+- **AltStore / SideStore / Sideloadly / 爱思助手**：在电脑或设备端导入该 `.ipa`，使用个人 Apple ID 自签后安装到 iPhone / iPad。
+
+## 在 macOS + Xcode 上从源码构建与安装
 
 1. 安装依赖（需 macOS + Xcode 15+）：
    ```bash
@@ -25,9 +32,9 @@
    ./build-ios.sh --open
    ```
    在 Xcode 的 `Signing & Capabilities` 中选择你的 Personal Team，连接 iPhone / iPad 点击 Run 即可安装。
-3. **方式 B：一键打包未签名 `.ipa`（适用于 TrollStore / AltStore / SideStore / Sideloadly）**
+3. **方式 B：一键打包未签名 `.ipa`（适用于 TrollStore / AltStore / SideStore / Sideloadly / 爱思助手）**
    ```bash
    cd ios
    ./build-ios.sh
    ```
-   产物输出在 `ios/build/QuarkBox-2.0.0-iOS-unsigned.ipa`。
+   产物输出在 `ios/build/QuarkBox-iOS-Native-v2.1.0.ipa`。

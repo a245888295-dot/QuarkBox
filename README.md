@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.0.0-F5B547?style=flat-square" alt="v2.0.0" />
+  <img src="https://img.shields.io/badge/Version-v2.1.0-F5B547?style=flat-square" alt="v2.1.0" />
   <img src="https://img.shields.io/badge/Windows-WPF%20%2B%20libmpv-0078D6?style=flat-square&logo=windows" alt="Windows" />
   <img src="https://img.shields.io/badge/macOS-SwiftUI%20%2B%20libmpv%20(arm64)-000000?style=flat-square&logo=apple" alt="macOS" />
   <img src="https://img.shields.io/badge/Android%20%2F%20TV-Compose%20%2B%20Media3-3DDC84?style=flat-square&logo=android" alt="Android / TV" />
@@ -16,17 +16,17 @@
 
 ---
 
-## v2.0.0 核心优势
+## v2.1.0 核心优势
 
-### 1. 全平台纯原生架构（统一版本号 `v2.0.0`）
+### 1. 全平台纯原生架构（统一版本号 `v2.1.0`）
 彻底告别 Electron、WebView 与后台常驻服务，四端全部采用操作系统原生 UI 与硬件解码管线：
 
 | 平台 | 技术栈 | 视频解码与加速引擎 | 统一版本 |
 |---|---|---|---|
-| **Windows (x64)** | C# WPF (DirectX) | 原生 `libmpv-2.dll`（`gpu-next`/`libplacebo` + D3D11 硬解 + `LocalStreamProxy`） | `v2.0.0` |
-| **macOS (Apple Silicon M1–M4)** | SwiftUI + AppKit + C Bridge | 原生 `libmpv.2.dylib`（VideoToolbox 硬解 + `LocalStreamProxy`） | `v2.0.0` |
-| **Android / Android TV & 投影仪** | Kotlin + Jetpack Compose | Media3 (ExoPlayer) + `LocalStreamProxy` + 遥控焦点导航 + 外部播放器联动 | `v2.0.0` |
-| **iOS / iPadOS (16+)** | SwiftUI + AVKit + Network | Apple VideoToolbox (`AVPlayer`) + `LocalStreamProxy` + Infuse/VidHub/VLC 一键唤起 | `v2.0.0` |
+| **Windows (x64)** | C# WPF (DirectX) | 原生 `libmpv-2.dll`（`gpu-next`/`libplacebo` + D3D11 硬解 + `LocalStreamProxy`） | `v2.1.0` |
+| **macOS (Apple Silicon M1–M4)** | SwiftUI + AppKit + C Bridge | 原生 `libmpv.2.dylib`（VideoToolbox 硬解 + `LocalStreamProxy`） | `v2.1.0` |
+| **Android / Android TV & 投影仪** | Kotlin + Jetpack Compose | Media3 (ExoPlayer) + `LocalStreamProxy` + 遥控焦点导航 + 外部播放器联动 | `v2.1.0` |
+| **iOS / iPadOS (16+)** | SwiftUI + AVKit + Network | Apple VideoToolbox (`AVPlayer`) + `LocalStreamProxy` + Infuse/VidHub/VLC 一键唤起 | `v2.1.0` |
 
 ### 2. 夸克 + 115 双网盘深度联动 & 跨云同片智能合并
 - **双云盘同库共存**：四端全面支持 **夸克网盘** 与 **115 网盘**（扫码登录 / 网页登录 / Cookie 登录），可自由勾选双云目录同步入库。
@@ -92,7 +92,7 @@ QuarkBox/
    ```bash
    node scripts/build-native.cjs
    ```
-3. 构建产物位于 `release/QuarkBox-Native/QuarkBox.exe` 与纯净分发包 `release/QuarkBox-2.0.0-win-x64-native.zip`。
+3. 构建产物位于 `release/QuarkBox-Native/QuarkBox.exe` 与纯净分发包 `release/QuarkBox-2.1.0-win-x64-native.zip`。
 
 ### macOS（Apple Silicon M1–M4）
 在 Mac 上安装 Xcode Command Line Tools 与 Homebrew 后，直接双击 `macos/一键编译打包 QuarkBox.command`，或在终端运行：
@@ -101,7 +101,7 @@ cd macos
 chmod +x build-macos.sh
 ./build-macos.sh
 ```
-脚本会自动编译 `arm64` 原生二进制、递归打包 `libmpv.2.dylib` 及依赖库并完成本地 `codesign`，输出 `macos/dist/QuarkBox.app` 与 `macos/dist/QuarkBox-2.0.0-mac-arm64.dmg`。
+脚本会自动编译 `arm64` 原生二进制、递归打包 `libmpv.2.dylib` 及依赖库并完成本地 `codesign`，输出 `macos/dist/QuarkBox.app` 与 `macos/dist/QuarkBox-2.1.0-mac-arm64.dmg`。
 
 ### Android / Android TV & 投影仪（免 Root）
 需要 JDK 17+、Android SDK (API 35) 与 Gradle 8.10+（或直接用 Android Studio 打开 `android-native/`）：

@@ -16,14 +16,11 @@ namespace QuarkBoxNative
         {
             try { SetProcessDPIAware(); } catch { }
 
-            // Enable modern TLS 1.2 + TLS 1.3 for Quark & Douban HTTPS APIs
-            try
-            {
-                ServicePointManager.SecurityProtocol =
-                    SecurityProtocolType.Tls12 | (SecurityProtocolType)12288;
-                ServicePointManager.DefaultConnectionLimit = 16;
-            }
-            catch { }
+            // Enable modern TLS 1.2 + optional TLS 1.3 for Quark & GitHub HTTPS APIs
+            // Separate assignments so Win10 / .NET 4.x builds without TLS 1.3 never discard TLS 1.2 or connection limits
+            try { ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12; } catch { }
+            try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)12288; } catch { }
+            try { ServicePointManager.DefaultConnectionLimit = 16; } catch { }
 
             var store = new AppStore();
 

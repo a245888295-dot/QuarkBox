@@ -1,4 +1,5 @@
 import SwiftUI
+import QuarkBoxCore
 
 struct CookieLoginSheet: View {
     @EnvironmentObject var app: AppState

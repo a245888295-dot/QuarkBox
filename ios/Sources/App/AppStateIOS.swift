@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import QuarkBoxCore
 
 public enum IOSTab: String, CaseIterable, Identifiable {
     case home = "首页"
@@ -42,6 +43,7 @@ public final class AppStateIOS: ObservableObject {
     @Published public var user115: QuarkUser?
     @Published public var scanRoots: [ScanRoot] = []
     @Published public var preferOriginalStream: Bool = false
+    @Published public var autoCloudSync: Bool = true
 
     @Published public var isScanning: Bool = false
     @Published public var scanProgress: ScanProgress = ScanProgress()
@@ -52,9 +54,13 @@ public final class AppStateIOS: ObservableObject {
 
     @Published public var checkingUpdate: Bool = false
     @Published public var updateInfo: AppUpdateInfo?
+    @Published public var latestDetectedUpdate: AppUpdateInfo?
 
     private var scanTask: Task<Void, Never>?
+    private var scanGeneration: Int = 0
     private var toastTask: Task<Void, Never>?
+    private var lastAutoUpdateCheck: Date = .distantPast
+    private var autoPromptedVersion: String = ""
 
     public var isLoggedIn: Bool { quarkLoggedIn || net115LoggedIn }
 
@@ -67,6 +73,10 @@ public final class AppStateIOS: ObservableObject {
         self.scanner = LibraryScanner(store: s, quark: quark, net115: net115, meta: meta)
         syncFromStore()
         Task { await refreshAccountsSilently() }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            checkUpdate(silent: true)
+        }
     }
 
     public func syncFromStore() {
@@ -78,6 +88,7 @@ public final class AppStateIOS: ObservableObject {
         user115 = store.config.user115
         scanRoots = store.config.scanRoots
         preferOriginalStream = store.config.preferOriginalStream
+        autoCloudSync = store.config.autoCloudSync
     }
 
     public func showToast(_ msg: String) {
@@ -100,6 +111,43 @@ public final class AppStateIOS: ObservableObject {
             _ = try? await net115.validateAndSave()
         }
         syncFromStore()
+        if quark.hasCookie && store.config.autoCloudSync {
+            await pullCloudSyncIfAvailable()
+        }
+    }
+
+    public func pullCloudSyncIfAvailable() async {
+        guard quark.hasCookie else { return }
+        if let res = await LibrarySyncService.pullFromQuarkCloud(store: store, quark: quark) {
+            syncFromStore()
+            if res.mergedItems > 0 || res.mergedProgress > 0 {
+                showToast("已自动同步夸克云端片库（\(res.mergedItems) 部影视 / \(res.mergedProgress) 条进度）")
+            }
+        }
+    }
+
+    public func setAutoCloudSync(_ enabled: Bool) {
+        store.config.autoCloudSync = enabled
+        store.saveConfig()
+        autoCloudSync = enabled
+    }
+
+    public func cloudSyncNow() async {
+        guard quarkLoggedIn else {
+            showToast("请先连接夸克网盘账号")
+            return
+        }
+        showToast("正在双向同步夸克云端片库与进度…")
+        let pull = await LibrarySyncService.pullFromQuarkCloud(store: store, quark: quark)
+        let pushed = await LibrarySyncService.pushToQuarkCloud(store: store, quark: quark, forceIfEmpty: true)
+        syncFromStore()
+        let mi = pull?.mergedItems ?? 0
+        let mp = pull?.mergedProgress ?? 0
+        if pushed {
+            showToast("云端同步完成：合并 \(mi) 部影视 / \(mp) 条进度")
+        } else {
+            showToast("已拉取云端同步：合并 \(mi) 部影视 / \(mp) 条进度")
+        }
     }
 
     public func startScan(customRoots: [ScanRoot]? = nil) {
@@ -110,10 +158,13 @@ public final class AppStateIOS: ObservableObject {
             scanRoots = cr
         }
         isScanning = true
+        scanGeneration += 1
+        let gen = scanGeneration
         scanProgress = ScanProgress(running: true, phase: "正在连接云端网盘…")
         scanTask = Task {
             do {
                 _ = try await scanner.scanAll(
+                    isCurrent: { @MainActor [weak self] in self?.scanGeneration == gen },
                     onProgress: { prog in
                         Task { @MainActor [weak self] in self?.scanProgress = prog }
                     },
@@ -121,10 +172,15 @@ public final class AppStateIOS: ObservableObject {
                         Task { @MainActor [weak self] in self?.library = items }
                     }
                 )
+                guard gen == scanGeneration, !Task.isCancelled else { return }
                 syncFromStore()
                 isScanning = false
                 showToast("片库同步完成，共 \(library.count) 部作品")
+                if quarkLoggedIn && store.config.autoCloudSync {
+                    _ = await LibrarySyncService.pushToQuarkCloud(store: store, quark: quark)
+                }
             } catch {
+                guard gen == scanGeneration else { return }
                 isScanning = false
                 if !Task.isCancelled {
                     showToast("同步失败：\(error.localizedDescription)")
@@ -134,6 +190,7 @@ public final class AppStateIOS: ObservableObject {
     }
 
     public func cancelScan() {
+        scanGeneration += 1
         scanTask?.cancel()
         isScanning = false
         showToast("已取消同步")
@@ -142,9 +199,12 @@ public final class AppStateIOS: ObservableObject {
     public func enrichMissingPosters() {
         guard !isScanning else { return }
         isScanning = true
+        scanGeneration += 1
+        let gen = scanGeneration
         scanProgress = ScanProgress(running: true, phase: "正在补全缺失海报…")
         scanTask = Task {
             _ = await scanner.enrichUnmatched(
+                isCurrent: { @MainActor [weak self] in self?.scanGeneration == gen },
                 onProgress: { prog in
                     Task { @MainActor [weak self] in self?.scanProgress = prog }
                 },
@@ -152,6 +212,7 @@ public final class AppStateIOS: ObservableObject {
                     Task { @MainActor [weak self] in self?.library = items }
                 }
             )
+            guard gen == scanGeneration, !Task.isCancelled else { return }
             syncFromStore()
             isScanning = false
             showToast("海报补全已完成")
@@ -226,6 +287,9 @@ public final class AppStateIOS: ObservableObject {
             store.library[idx] = updated
             store.saveLibrary()
             syncFromStore()
+            if quarkLoggedIn && store.config.autoCloudSync {
+                Task { _ = await LibrarySyncService.pushToQuarkCloud(store: store, quark: quark) }
+            }
         }
     }
 
@@ -260,20 +324,36 @@ public final class AppStateIOS: ObservableObject {
         showToast("已清空本地片库")
     }
 
-    public func checkUpdate() {
+    public func checkUpdateOnForegroundIfNeeded() {
+        guard !checkingUpdate else { return }
+        guard Date().timeIntervalSince(lastAutoUpdateCheck) >= 6 * 3600 else { return }
+        checkUpdate(silent: true)
+    }
+
+    public func checkUpdate(silent: Bool = false) {
         guard !checkingUpdate else { return }
         checkingUpdate = true
         Task {
             defer { checkingUpdate = false }
             do {
                 let info = try await UpdateServiceIOS.checkForUpdate()
+                lastAutoUpdateCheck = Date()
                 if info.hasUpdate {
-                    updateInfo = info
+                    latestDetectedUpdate = info
+                    if !silent || (playingSession == nil && autoPromptedVersion != info.latestVersion) {
+                        autoPromptedVersion = info.latestVersion
+                        updateInfo = info
+                    }
                 } else {
-                    showToast("当前已是最新版本 (v\(UpdateServiceIOS.currentVersion))")
+                    latestDetectedUpdate = nil
+                    if !silent {
+                        showToast("当前已是最新版本 (v\(UpdateServiceIOS.currentVersion))")
+                    }
                 }
             } catch {
-                showToast("检查更新失败：\(error.localizedDescription)")
+                if !silent {
+                    showToast("检查更新失败：\(error.localizedDescription)")
+                }
             }
         }
     }

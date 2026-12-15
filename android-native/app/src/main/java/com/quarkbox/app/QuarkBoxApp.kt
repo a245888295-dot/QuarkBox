@@ -7,9 +7,11 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.quarkbox.app.data.AppStore
 import com.quarkbox.app.data.LibraryScanner
+import com.quarkbox.app.data.LocalStreamProxy
 import com.quarkbox.app.data.MetadataService
 import com.quarkbox.app.data.Netdisk115Client
 import com.quarkbox.app.data.QuarkClient
+import com.quarkbox.app.data.SharedRules
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -30,6 +32,8 @@ class QuarkBoxApp : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        LocalStreamProxy.initCacheDir(cacheDir)
+        SharedRules.init(this)
         store = AppStore(this)
         quarkClient = QuarkClient(store)
         netdisk115Client = Netdisk115Client(store)

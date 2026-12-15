@@ -1,8 +1,12 @@
 package com.quarkbox.app.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,18 +27,26 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.History
@@ -47,6 +59,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -71,6 +84,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,9 +93,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -89,8 +119,10 @@ import com.quarkbox.app.BuildConfig
 import com.quarkbox.app.data.AppConfig
 import com.quarkbox.app.data.AppStore
 import com.quarkbox.app.data.AppUpdateInfo
+import com.quarkbox.app.data.ExternalPlayerOption
 import com.quarkbox.app.data.MediaItem
 import com.quarkbox.app.data.MediaParser
+import com.quarkbox.app.data.MovieCollection
 import com.quarkbox.app.data.Netdisk115Client
 import com.quarkbox.app.data.PlayerPrefs
 import com.quarkbox.app.data.QuarkClient
@@ -98,16 +130,24 @@ import com.quarkbox.app.data.UpdateDownloadProgress
 import com.quarkbox.app.data.QuarkFileEntry
 import com.quarkbox.app.data.ScanProgressState
 import com.quarkbox.app.data.ScanRoot
+import com.quarkbox.app.data.SyncResultSummary
 import com.quarkbox.app.data.WatchProgress
 import com.quarkbox.app.data.formatFileSize
+import com.quarkbox.app.ui.components.CollectionPosterCard
 import com.quarkbox.app.ui.components.ContinueWatchingCard
 import com.quarkbox.app.ui.components.EmptyLibraryPrompt
 import com.quarkbox.app.ui.components.HeroCarousel
 import com.quarkbox.app.ui.components.PosterCard
 import com.quarkbox.app.ui.components.ScanStatusBanner
+import com.quarkbox.app.ui.components.TvFocusRingColor
+import com.quarkbox.app.ui.components.TvSafeTextField
+import com.quarkbox.app.ui.components.optionalFocusRequester
+import com.quarkbox.app.ui.components.tvFieldKeyNav
+import com.quarkbox.app.ui.components.tvFocusHighlight
 import com.quarkbox.app.ui.theme.AdaptiveLayout
 import com.quarkbox.app.ui.theme.ObsidianColors
 import com.quarkbox.app.ui.theme.ScreenSizeClass
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 enum class LibraryFilter(val label: String) {
@@ -135,18 +175,79 @@ fun HomeLibraryScreen(
     store: AppStore,
     adaptive: AdaptiveLayout,
     loggedIn: Boolean,
+    contentFocusRequester: FocusRequester? = null,
+    isVisible: Boolean = true,
+    restoreFocusToken: Int = 0,
     onLoginClick: () -> Unit,
     onChooseFolders: () -> Unit,
     onSyncNow: () -> Unit,
     onCancelScan: () -> Unit,
     onOpenDetail: (MediaItem) -> Unit,
-    onPlayItem: (MediaItem, String?) -> Unit
+    onPlayItem: (MediaItem, String?) -> Unit,
+    onEditItem: (MediaItem) -> Unit = {},
+    onDeleteItem: (String) -> Unit = {}
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var searchExpanded by remember { mutableStateOf(false) }
     var activeFilter by remember { mutableStateOf(LibraryFilter.ALL) }
     var activeSort by remember { mutableStateOf(LibrarySort.ADDED) }
     var showSortMenu by remember { mutableStateOf(false) }
+    var groupCollections by remember { mutableStateOf(true) }
+    var activeCollectionId by remember { mutableStateOf<String?>(null) }
+    var quickActionItem by remember { mutableStateOf<MediaItem?>(null) }
+    var pendingDeleteItem by remember { mutableStateOf<MediaItem?>(null) }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val view = LocalView.current
+    val homeGridState = rememberLazyGridState()
+    val fallbackFilterRequester = remember { FocusRequester() }
+    val homeRestoreRequester = remember { FocusRequester() }
+    val colItemRestoreRequester = remember { FocusRequester() }
+    val searchFieldRequester = remember { FocusRequester() }
+    val searchButtonRequester = remember { FocusRequester() }
+    val searchCloseRequester = remember { FocusRequester() }
+    val homeScope = rememberCoroutineScope()
+    var lastOpenedEntryKey by remember { mutableStateOf<String?>(null) }
+    var lastOpenedColMovieId by remember { mutableStateOf<String?>(null) }
+    var colEnterToken by remember { mutableIntStateOf(0) }
+    var colReturnToken by remember { mutableIntStateOf(0) }
+    var consumedRestoreToken by remember { mutableIntStateOf(0) }
+    var consumedColReturnToken by remember { mutableIntStateOf(0) }
+    LaunchedEffect(searchExpanded) {
+        if (searchExpanded) {
+            delay(60L)
+            runCatching { searchFieldRequester.requestFocus() }
+        }
+    }
+    LaunchedEffect(homeGridState.isScrollInProgress) {
+        if (homeGridState.isScrollInProgress && (searchExpanded || !adaptive.isTv)) {
+            keyboardController?.hide()
+            hideSoftKeyboard(view, clearViewFocus = false)
+        }
+    }
+
+    LaunchedEffect(colReturnToken, restoreFocusToken, isVisible) {
+        if (!adaptive.isTv || !isVisible || activeCollectionId != null) return@LaunchedEffect
+        if (colReturnToken <= 0 && restoreFocusToken <= 0) return@LaunchedEffect
+        val freshColReturn = colReturnToken != consumedColReturnToken
+        val freshRestore = restoreFocusToken != consumedRestoreToken
+        if (!freshColReturn && !freshRestore) return@LaunchedEffect
+        consumedColReturnToken = colReturnToken
+        consumedRestoreToken = restoreFocusToken
+        val delays = longArrayOf(60L, 110L, 170L)
+        for ((attempt, waitMs) in delays.withIndex()) {
+            delay(waitMs)
+            val focused = when (lastOpenedEntryKey) {
+                "hero" -> contentFocusRequester != null && runCatching { contentFocusRequester.requestFocus() }.isSuccess
+                null -> false
+                else -> runCatching { homeRestoreRequester.requestFocus() }.isSuccess
+            }
+            if (focused) break
+            if (attempt == delays.lastIndex) {
+                runCatching { contentFocusRequester?.requestFocus() }
+            }
+        }
+    }
 
     val continueItems = remember(library, progressMap) {
         val byId = library.associateBy { it.id }
@@ -201,266 +302,748 @@ fun HomeLibraryScreen(
             .toList()
     }
 
+    val displayEntries = remember(filtered, groupCollections, searchQuery, activeFilter) {
+        val enableCols = groupCollections && searchQuery.isBlank() && activeFilter != LibraryFilter.TV
+        MediaParser.buildLibraryDisplayEntries(filtered, enableCols)
+    }
+
     val hPad = adaptive.horizontalPadding
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        // Adaptive Top Header Bar
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = hPad, vertical = 12.dp)
-        ) {
-            if (!searchExpanded || adaptive.sizeClass != ScreenSizeClass.COMPACT) {
-                Column(modifier = Modifier.weight(if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 1f else 0.7f)) {
-                    Text(
-                        text = "QuarkBox",
-                        color = ObsidianColors.Amber,
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                    val subtitle = when {
-                        !loggedIn -> "未连接夸克网盘"
-                        library.isEmpty() -> "已登录：${config.user?.nickname ?: "夸克用户"}"
-                        else -> "${library.size} 部影视 · ${config.user?.nickname ?: "私人影院"}"
-                    }
-                    Text(
-                        text = subtitle,
-                        color = ObsidianColors.TextMuted,
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            if (searchExpanded || adaptive.sizeClass != ScreenSizeClass.COMPACT) {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    singleLine = true,
-                    placeholder = { Text("搜索片名、演员、导演、类型…", color = ObsidianColors.TextMuted) },
-                    leadingIcon = { Icon(Icons.Rounded.Search, null, tint = ObsidianColors.TextMuted) },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty() || (searchExpanded && adaptive.sizeClass == ScreenSizeClass.COMPACT)) {
-                            IconButton(onClick = {
-                                searchQuery = ""
-                                searchExpanded = false
-                            }) {
-                                Icon(Icons.Rounded.Close, "清空", tint = ObsidianColors.TextSecondary)
-                            }
-                        }
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = ObsidianColors.Amber,
-                        unfocusedBorderColor = ObsidianColors.Border,
-                        focusedContainerColor = ObsidianColors.Surface,
-                        unfocusedContainerColor = ObsidianColors.Surface,
-                        focusedTextColor = ObsidianColors.TextPrimary,
-                        unfocusedTextColor = ObsidianColors.TextPrimary
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(50.dp)
-                )
-            } else {
-                IconButton(onClick = { searchExpanded = true }) {
-                    Icon(Icons.Rounded.Search, "搜索", tint = ObsidianColors.TextPrimary)
-                }
-            }
-
-            if (loggedIn) {
-                IconButton(
-                    onClick = { if (scanState.running) onCancelScan() else onSyncNow() }
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Sync,
-                        contentDescription = "同步片库",
-                        tint = if (scanState.running) ObsidianColors.Amber else ObsidianColors.TextPrimary
-                    )
-                }
-            } else {
-                Button(
-                    onClick = onLoginClick,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ObsidianColors.Amber,
-                        contentColor = ObsidianColors.OnAmber
-                    ),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
-                ) {
-                    Text("登录", fontWeight = FontWeight.Bold)
-                }
-            }
+    // Dedicated Movie Series Collection Drill-Down Screen
+    val openedCol = activeCollectionId?.let { id ->
+        displayEntries.firstOrNull { it.collection?.id == id }?.collection
+    }
+    fun closeCollection() {
+        activeCollectionId = null
+        colReturnToken++
+    }
+    LaunchedEffect(activeCollectionId, openedCol == null) {
+        if (activeCollectionId != null && openedCol == null) closeCollection()
+    }
+    BackHandler(enabled = isVisible && (openedCol != null || searchExpanded)) {
+        if (openedCol != null) {
+            closeCollection()
+        } else {
+            searchQuery = ""
+            searchExpanded = false
+            if (!adaptive.isTv) focusManager.clearFocus()
+            keyboardController?.hide()
+            hideSoftKeyboard(view, clearViewFocus = false)
         }
+    }
+    if (openedCol != null) {
+        HomeCollectionDrillDown(
+            openedCol = openedCol,
+            progressMap = progressMap,
+            store = store,
+            adaptive = adaptive,
+            isVisible = isVisible,
+            colEnterToken = colEnterToken,
+            restoreFocusToken = restoreFocusToken,
+            lastOpenedColMovieId = lastOpenedColMovieId,
+            contentFocusRequester = contentFocusRequester,
+            colItemRestoreRequester = colItemRestoreRequester,
+            onBack = { closeCollection() },
+            onPlayItem = onPlayItem,
+            onSelectMovie = { movie ->
+                lastOpenedColMovieId = movie.id
+                onOpenDetail(movie)
+            },
+            onLongClickMovie = { movie -> quickActionItem = movie }
+        )
+    } else {
+        Column(modifier = Modifier.fillMaxSize()) {
+            HomeLibraryTopBar(
+                hPad = hPad,
+                adaptive = adaptive,
+                loggedIn = loggedIn,
+                nickname = config.user?.nickname,
+                libraryCount = library.size,
+                searchExpanded = searchExpanded,
+                searchQuery = searchQuery,
+                scanRunning = scanState.running,
+                onSearchQueryChange = { searchQuery = it },
+                onExpandSearch = { searchExpanded = true },
+                onCloseSearch = {
+                    searchQuery = ""
+                    searchExpanded = false
+                    if (!adaptive.isTv) focusManager.clearFocus()
+                    keyboardController?.hide()
+                    hideSoftKeyboard(view, clearViewFocus = false)
+                    if (adaptive.isTv) {
+                        homeScope.launch {
+                            delay(60L)
+                            runCatching { searchButtonRequester.requestFocus() }
+                        }
+                    }
+                },
+                onHideIme = {
+                    if (!adaptive.isTv) focusManager.clearFocus()
+                    keyboardController?.hide()
+                    hideSoftKeyboard(view, clearViewFocus = false)
+                },
+                searchFieldRequester = searchFieldRequester,
+                searchButtonRequester = searchButtonRequester,
+                searchCloseRequester = searchCloseRequester,
+                onSyncClick = { if (scanState.running) onCancelScan() else onSyncNow() },
+                onLoginClick = onLoginClick
+            )
 
-        // Unified Smooth Scrolling Cinema Feed & Adaptive Poster Grid
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(adaptive.posterColumns),
-            contentPadding = PaddingValues(
-                start = hPad,
-                end = hPad,
-                top = 4.dp,
-                bottom = 28.dp
-            ),
-            horizontalArrangement = Arrangement.spacedBy(if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 11.dp else 16.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            if (scanState.running || scanState.phase == "error") {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    ScanStatusBanner(state = scanState, onCancel = onCancelScan)
-                }
-            }
-
-            if (library.isEmpty()) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    EmptyLibraryPrompt(
-                        loggedIn = loggedIn,
-                        onLoginClick = onLoginClick,
-                        onChooseFolders = onChooseFolders,
-                        onScanAll = onSyncNow,
-                        modifier = Modifier.padding(top = 12.dp)
-                    )
-                }
-            } else {
-                // Featured Hero Carousel (hidden while typing search query)
-                if (searchQuery.isBlank() && heroItems.isNotEmpty() && activeFilter == LibraryFilter.ALL) {
+            // Unified Smooth Scrolling Cinema Feed & Adaptive Poster Grid
+            LazyVerticalGrid(
+                state = homeGridState,
+                columns = GridCells.Fixed(adaptive.posterColumns),
+                contentPadding = PaddingValues(
+                    start = hPad,
+                    end = hPad,
+                    top = 4.dp,
+                    bottom = if (adaptive.isTv) 88.dp else 28.dp
+                ),
+                horizontalArrangement = Arrangement.spacedBy(if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 11.dp else 16.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                if (scanState.running || scanState.phase == "error") {
                     item(span = { GridItemSpan(maxLineSpan) }) {
-                        HeroCarousel(
-                            items = heroItems,
-                            store = store,
-                            adaptive = adaptive,
-                            onPlay = { item ->
-                                val saved = progressMap[item.id]
-                                onPlayItem(item, saved?.fid ?: item.defaultFid)
-                            },
-                            onDetail = onOpenDetail
+                        ScanStatusBanner(state = scanState, onCancel = onCancelScan)
+                    }
+                }
+
+                val showHeroBanner = searchQuery.isBlank() && heroItems.isNotEmpty() && activeFilter == LibraryFilter.ALL
+                val filterRowFocusRequester = if (!showHeroBanner && contentFocusRequester != null) {
+                    contentFocusRequester
+                } else {
+                    fallbackFilterRequester
+                }
+                if (library.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        EmptyLibraryPrompt(
+                            loggedIn = loggedIn,
+                            onLoginClick = onLoginClick,
+                            onChooseFolders = onChooseFolders,
+                            onScanAll = onSyncNow,
+                            primaryFocusRequester = contentFocusRequester,
+                            modifier = Modifier.padding(top = 12.dp)
                         )
                     }
-                }
-
-                // Continue Watching Horizontal Shelf
-                if (searchQuery.isBlank() && continueItems.isNotEmpty()) {
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        Column {
-                            Text(
-                                text = "继续观看",
-                                color = ObsidianColors.TextPrimary,
-                                style = MaterialTheme.typography.titleLarge,
-                                modifier = Modifier.padding(bottom = 10.dp)
+                } else {
+                    // Featured Hero Carousel (hidden while typing search query)
+                    if (showHeroBanner) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            HeroCarousel(
+                                items = heroItems,
+                                store = store,
+                                adaptive = adaptive,
+                                primaryFocusRequester = contentFocusRequester,
+                                onPlay = { item ->
+                                    val saved = progressMap[item.id]
+                                    onPlayItem(item, saved?.fid ?: item.defaultFid)
+                                },
+                                onDetail = {
+                                    lastOpenedEntryKey = "hero"
+                                    onOpenDetail(it)
+                                }
                             )
-                            LazyRow(
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                items(continueItems, key = { it.first.id }) { (item, prog) ->
-                                    ContinueWatchingCard(
-                                        item = item,
-                                        progress = prog,
-                                        store = store,
-                                        onPlay = { onPlayItem(item, prog.fid.ifBlank { item.defaultFid }) },
-                                        onOpenDetail = { onOpenDetail(item) },
-                                        modifier = Modifier.width(if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 275.dp else 310.dp)
-                                    )
+                        }
+                    }
+
+                    // Continue Watching Horizontal Shelf
+                    if (searchQuery.isBlank() && continueItems.isNotEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Column {
+                                Text(
+                                    text = "继续观看",
+                                    color = ObsidianColors.TextPrimary,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    modifier = Modifier.padding(bottom = 10.dp)
+                                )
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    items(continueItems, key = { it.first.id }) { (item, prog) ->
+                                        ContinueWatchingCard(
+                                            item = item,
+                                            progress = prog,
+                                            store = store,
+                                            onPlay = { onPlayItem(item, prog.fid.ifBlank { item.defaultFid }) },
+                                            onOpenDetail = {
+                                                lastOpenedEntryKey = "cw:${item.id}"
+                                                onOpenDetail(item)
+                                            },
+                                            primaryFocusRequester = if (lastOpenedEntryKey == "cw:${item.id}") homeRestoreRequester else null,
+                                            downFocusRequester = filterRowFocusRequester,
+                                            modifier = Modifier.width(if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 275.dp else 310.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                // Filter Chips & Sort Controls Row
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            items(LibraryFilter.entries) { f ->
-                                val selected = activeFilter == f
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = { activeFilter = f },
-                                    label = {
-                                        Text(
-                                            text = f.label,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                        )
+                    // Filter Chips & Sort Controls Row
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        HomeFilterSortBar(
+                            activeFilter = activeFilter,
+                            activeSort = activeSort,
+                            groupCollections = groupCollections,
+                            showCollectionsToggle = searchQuery.isBlank() && activeFilter != LibraryFilter.TV,
+                            showSortMenu = showSortMenu,
+                            filterRowFocusRequester = filterRowFocusRequester,
+                            onSelectFilter = { f ->
+                                if (searchExpanded) {
+                                    if (!adaptive.isTv) focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                    hideSoftKeyboard(view, clearViewFocus = false)
+                                }
+                                activeFilter = f
+                            },
+                            onToggleCollections = { groupCollections = !groupCollections },
+                            onShowSortMenuChange = { showSortMenu = it },
+                            onSelectSort = { activeSort = it }
+                        )
+                    }
+
+                    if (displayEntries.isEmpty()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 48.dp)
+                            ) {
+                                Text("没有匹配的影视作品", color = ObsidianColors.TextMuted)
+                            }
+                        }
+                    } else {
+                        items(displayEntries, key = { it.key }) { entry ->
+                            val col = entry.collection
+                            val it = entry.item
+                            if (col != null) {
+                                CollectionPosterCard(
+                                    collection = col,
+                                    store = store,
+                                    onClick = {
+                                        lastOpenedEntryKey = entry.key
+                                        lastOpenedColMovieId = null
+                                        activeCollectionId = col.id
+                                        colEnterToken++
                                     },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = ObsidianColors.AmberDim,
-                                        selectedLabelColor = ObsidianColors.AmberBright,
-                                        containerColor = ObsidianColors.Surface,
-                                        labelColor = ObsidianColors.TextSecondary
-                                    ),
-                                    border = FilterChipDefaults.filterChipBorder(
-                                        enabled = true,
-                                        selected = selected,
-                                        borderColor = ObsidianColors.Border,
-                                        selectedBorderColor = ObsidianColors.Amber.copy(alpha = 0.6f)
+                                    modifier = Modifier.optionalFocusRequester(
+                                        if (entry.key == lastOpenedEntryKey) homeRestoreRequester else null
+                                    )
+                                )
+                            } else if (it != null) {
+                                PosterCard(
+                                    item = it,
+                                    store = store,
+                                    progress = progressMap[it.id],
+                                    onClick = {
+                                        if (searchExpanded) {
+                                            if (!adaptive.isTv) focusManager.clearFocus()
+                                            keyboardController?.hide()
+                                            hideSoftKeyboard(view, clearViewFocus = false)
+                                        }
+                                        lastOpenedEntryKey = entry.key
+                                        onOpenDetail(it)
+                                    },
+                                    onLongClick = { quickActionItem = it },
+                                    modifier = Modifier.optionalFocusRequester(
+                                        if (entry.key == lastOpenedEntryKey) homeRestoreRequester else null
                                     )
                                 )
                             }
                         }
-
-                        Box {
-                            TextButton(onClick = { showSortMenu = true }) {
-                                Icon(Icons.AutoMirrored.Rounded.Sort, null, tint = ObsidianColors.Amber, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(activeSort.label, color = ObsidianColors.TextSecondary)
-                            }
-                            DropdownMenu(
-                                expanded = showSortMenu,
-                                onDismissRequest = { showSortMenu = false },
-                                containerColor = ObsidianColors.SurfaceElevated
-                            ) {
-                                LibrarySort.entries.forEach { s ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                s.label,
-                                                color = if (s == activeSort) ObsidianColors.Amber else ObsidianColors.TextPrimary
-                                            )
-                                        },
-                                        onClick = {
-                                            activeSort = s
-                                            showSortMenu = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (filtered.isEmpty()) {
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 48.dp)
-                        ) {
-                            Text("没有匹配的影视作品", color = ObsidianColors.TextMuted)
-                        }
-                    }
-                } else {
-                    items(filtered, key = { it.id }) { item ->
-                        PosterCard(
-                            item = item,
-                            store = store,
-                            progress = progressMap[item.id],
-                            onClick = { onOpenDetail(item) }
-                        )
                     }
                 }
             }
         }
     }
+
+    quickActionItem?.let { qItem ->
+        fun openFromQuickActions(open: (MediaItem) -> Unit) {
+            if (openedCol != null) {
+                lastOpenedColMovieId = qItem.id
+            } else {
+                lastOpenedEntryKey = displayEntries.firstOrNull { it.item?.id == qItem.id }?.key
+            }
+            quickActionItem = null
+            open(qItem)
+        }
+        HomeQuickActionDialog(
+            item = qItem,
+            onDismiss = { quickActionItem = null },
+            onDetail = { openFromQuickActions(onOpenDetail) },
+            onPlay = { quickActionItem = null; onPlayItem(qItem, progressMap[qItem.id]?.fid ?: qItem.defaultFid) },
+            onEdit = { openFromQuickActions(onEditItem) },
+            onDelete = { quickActionItem = null; pendingDeleteItem = qItem }
+        )
+    }
+
+    pendingDeleteItem?.let { dItem ->
+        HomeDeleteConfirmDialog(
+            item = dItem,
+            onDismiss = { pendingDeleteItem = null },
+            onConfirm = { pendingDeleteItem = null; onDeleteItem(dItem.id) }
+        )
+    }
+}
+
+@Composable
+private fun HomeCollectionDrillDown(
+    openedCol: MovieCollection,
+    progressMap: Map<String, WatchProgress>,
+    store: AppStore,
+    adaptive: AdaptiveLayout,
+    isVisible: Boolean,
+    colEnterToken: Int,
+    restoreFocusToken: Int,
+    lastOpenedColMovieId: String?,
+    contentFocusRequester: FocusRequester?,
+    colItemRestoreRequester: FocusRequester,
+    onBack: () -> Unit,
+    onPlayItem: (MediaItem, String?) -> Unit,
+    onSelectMovie: (MediaItem) -> Unit,
+    onLongClickMovie: (MediaItem) -> Unit
+) {
+    val hPad = adaptive.horizontalPadding
+    val colTargetMovieId = remember(openedCol, lastOpenedColMovieId) {
+        lastOpenedColMovieId?.takeIf { id -> openedCol.items.any { it.id == id } }
+            ?: openedCol.items.firstOrNull()?.id
+    }
+    LaunchedEffect(openedCol.id, colEnterToken, restoreFocusToken, isVisible) {
+        if (!adaptive.isTv || !isVisible) return@LaunchedEffect
+        for (waitMs in longArrayOf(60L, 110L, 160L)) {
+            delay(waitMs)
+            if (runCatching { colItemRestoreRequester.requestFocus() }.isSuccess) break
+        }
+    }
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = hPad, vertical = 12.dp)
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .let { m -> if (colTargetMovieId == null) m.optionalFocusRequester(contentFocusRequester) else m }
+                    .tvFocusHighlight(CircleShape)
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回片库", tint = ObsidianColors.TextPrimary)
+            }
+            Spacer(Modifier.width(4.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = openedCol.title,
+                    color = ObsidianColors.TextPrimary,
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "电影系列合集 · ${openedCol.yearSpan}",
+                    color = ObsidianColors.AmberBright,
+                    style = MaterialTheme.typography.labelMedium
+                )
+            }
+            openedCol.items.firstOrNull()?.let { firstMovie ->
+                Button(
+                    onClick = { onPlayItem(firstMovie, firstMovie.defaultFid) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ObsidianColors.Amber,
+                        contentColor = ObsidianColors.OnAmber
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) {
+                    Text("播第 1 部", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(adaptive.posterColumns),
+            contentPadding = PaddingValues(
+                start = hPad,
+                end = hPad,
+                top = 8.dp,
+                bottom = if (adaptive.isTv) 88.dp else 24.dp
+            ),
+            horizontalArrangement = Arrangement.spacedBy(if (adaptive.isTv) 18.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (adaptive.isTv) 22.dp else 16.dp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            items(openedCol.items, key = { it.id }) { movie ->
+                PosterCard(
+                    item = movie,
+                    store = store,
+                    progress = progressMap[movie.id],
+                    onClick = { onSelectMovie(movie) },
+                    onLongClick = { onLongClickMovie(movie) },
+                    modifier = Modifier.optionalFocusRequester(
+                        if (movie.id == colTargetMovieId) colItemRestoreRequester else null
+                    )
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeLibraryTopBar(
+    hPad: androidx.compose.ui.unit.Dp,
+    adaptive: AdaptiveLayout,
+    loggedIn: Boolean,
+    nickname: String?,
+    libraryCount: Int,
+    searchExpanded: Boolean,
+    searchQuery: String,
+    scanRunning: Boolean,
+    onSearchQueryChange: (String) -> Unit,
+    onExpandSearch: () -> Unit,
+    onCloseSearch: () -> Unit,
+    onHideIme: () -> Unit,
+    searchFieldRequester: FocusRequester,
+    searchButtonRequester: FocusRequester,
+    searchCloseRequester: FocusRequester,
+    onSyncClick: () -> Unit,
+    onLoginClick: () -> Unit
+) {
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val view = LocalView.current
+    var fieldValue by remember { mutableStateOf(TextFieldValue(searchQuery)) }
+    LaunchedEffect(searchQuery) {
+        if (fieldValue.text != searchQuery) fieldValue = TextFieldValue(searchQuery)
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = hPad, vertical = 12.dp)
+    ) {
+        if (!searchExpanded || adaptive.sizeClass != ScreenSizeClass.COMPACT) {
+            Column(modifier = Modifier.weight(if (!searchExpanded || adaptive.sizeClass == ScreenSizeClass.COMPACT) 1f else 0.7f)) {
+                Text(
+                    text = "QuarkBox",
+                    color = ObsidianColors.Amber,
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                val subtitle = when {
+                    !loggedIn -> "未连接夸克网盘"
+                    libraryCount == 0 -> "已登录：${nickname ?: "夸克用户"}"
+                    else -> "$libraryCount 部影视 · ${nickname ?: "私人影院"}"
+                }
+                Text(
+                    text = subtitle,
+                    color = ObsidianColors.TextMuted,
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (searchExpanded) {
+            OutlinedTextField(
+                value = fieldValue,
+                onValueChange = {
+                    fieldValue = it
+                    onSearchQueryChange(it.text)
+                },
+                singleLine = true,
+                placeholder = { Text("搜索片名、演员、导演、类型…", color = ObsidianColors.TextMuted) },
+                leadingIcon = { Icon(Icons.Rounded.Search, null, tint = ObsidianColors.TextMuted) },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(
+                    onSearch = { onHideIme() },
+                    onDone = { onHideIme() }
+                ),
+                trailingIcon = {
+                    IconButton(
+                        onClick = onCloseSearch,
+                        modifier = Modifier
+                            .focusRequester(searchCloseRequester)
+                            .tvFocusHighlight(CircleShape)
+                    ) {
+                        Icon(Icons.Rounded.Close, "关闭搜索", tint = ObsidianColors.TextSecondary)
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = ObsidianColors.Amber,
+                    unfocusedBorderColor = ObsidianColors.Border,
+                    focusedContainerColor = ObsidianColors.Surface,
+                    unfocusedContainerColor = ObsidianColors.Surface,
+                    focusedTextColor = ObsidianColors.TextPrimary,
+                    unfocusedTextColor = ObsidianColors.TextPrimary
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(50.dp)
+                    .focusRequester(searchFieldRequester)
+                    .onPreviewKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when (event.key) {
+                            Key.DirectionDown -> {
+                                focusManager.moveFocus(FocusDirection.Down)
+                                true
+                            }
+                            Key.DirectionRight -> {
+                                if (fieldValue.text.isEmpty() || fieldValue.selection == TextRange(fieldValue.text.length)) {
+                                    runCatching { searchCloseRequester.requestFocus() }.isSuccess
+                                } else false
+                            }
+                            Key.DirectionLeft -> {
+                                if (fieldValue.text.isEmpty() || fieldValue.selection == TextRange(0)) {
+                                    focusManager.moveFocus(FocusDirection.Left)
+                                    true
+                                } else false
+                            }
+                            Key.Back -> {
+                                onCloseSearch()
+                                fieldValue = TextFieldValue("")
+                                keyboardController?.hide()
+                                hideSoftKeyboard(view, clearViewFocus = false)
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+            )
+        } else {
+            OutlinedButton(
+                onClick = onExpandSearch,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, ObsidianColors.Border),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .focusRequester(searchButtonRequester)
+                    .tvFocusHighlight(RoundedCornerShape(12.dp))
+            ) {
+                Icon(Icons.Rounded.Search, "搜索", tint = ObsidianColors.TextPrimary, modifier = Modifier.size(18.dp))
+                if (adaptive.sizeClass != ScreenSizeClass.COMPACT) {
+                    Spacer(Modifier.width(6.dp))
+                    Text("搜索", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+
+        if (loggedIn) {
+            IconButton(
+                onClick = onSyncClick,
+                modifier = Modifier.tvFocusHighlight(CircleShape)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Sync,
+                    contentDescription = "同步片库",
+                    tint = if (scanRunning) ObsidianColors.Amber else ObsidianColors.TextPrimary
+                )
+            }
+        } else {
+            Button(
+                onClick = onLoginClick,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ObsidianColors.Amber,
+                    contentColor = ObsidianColors.OnAmber
+                ),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+            ) {
+                Text("登录", fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeFilterSortBar(
+    activeFilter: LibraryFilter,
+    activeSort: LibrarySort,
+    groupCollections: Boolean,
+    showCollectionsToggle: Boolean,
+    showSortMenu: Boolean,
+    filterRowFocusRequester: FocusRequester,
+    onSelectFilter: (LibraryFilter) -> Unit,
+    onToggleCollections: () -> Unit,
+    onShowSortMenuChange: (Boolean) -> Unit,
+    onSelectSort: (LibrarySort) -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            items(LibraryFilter.entries) { f ->
+                val selected = activeFilter == f
+                FilterChip(
+                    selected = selected,
+                    onClick = { onSelectFilter(f) },
+                    modifier = Modifier
+                        .let { m ->
+                            if (f == LibraryFilter.ALL) m.focusRequester(filterRowFocusRequester)
+                            else m
+                        }
+                        .tvFocusHighlight(RoundedCornerShape(8.dp)),
+                    label = {
+                        Text(
+                            text = f.label,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ObsidianColors.AmberDim,
+                        selectedLabelColor = ObsidianColors.AmberBright,
+                        containerColor = ObsidianColors.Surface,
+                        labelColor = ObsidianColors.TextSecondary
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = selected,
+                        borderColor = ObsidianColors.Border,
+                        selectedBorderColor = ObsidianColors.Amber.copy(alpha = 0.6f)
+                    )
+                )
+            }
+        }
+
+        if (showCollectionsToggle) {
+            FilterChip(
+                selected = groupCollections,
+                onClick = onToggleCollections,
+                label = {
+                    Text(
+                        text = "合集",
+                        fontWeight = if (groupCollections) FontWeight.Bold else FontWeight.Medium
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = ObsidianColors.AmberDim,
+                    selectedLabelColor = ObsidianColors.AmberBright,
+                    containerColor = ObsidianColors.Surface,
+                    labelColor = ObsidianColors.TextSecondary
+                ),
+                border = FilterChipDefaults.filterChipBorder(
+                    enabled = true,
+                    selected = groupCollections,
+                    borderColor = ObsidianColors.Border,
+                    selectedBorderColor = ObsidianColors.Amber.copy(alpha = 0.6f)
+                ),
+                modifier = Modifier.padding(start = 6.dp).tvFocusHighlight(RoundedCornerShape(8.dp))
+            )
+        }
+
+        Box {
+            TextButton(
+                onClick = { onShowSortMenuChange(true) },
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.Sort, null, tint = ObsidianColors.Amber, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(activeSort.label, color = ObsidianColors.TextSecondary)
+            }
+            DropdownMenu(
+                expanded = showSortMenu,
+                onDismissRequest = { onShowSortMenuChange(false) },
+                containerColor = ObsidianColors.SurfaceElevated
+            ) {
+                LibrarySort.entries.forEach { s ->
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                s.label,
+                                color = if (s == activeSort) ObsidianColors.Amber else ObsidianColors.TextPrimary
+                            )
+                        },
+                        onClick = {
+                            onSelectSort(s)
+                            onShowSortMenuChange(false)
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeQuickActionDialog(
+    item: MediaItem,
+    onDismiss: () -> Unit,
+    onDetail: () -> Unit,
+    onPlay: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ObsidianColors.Surface,
+        title = { Text(item.title, color = ObsidianColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onPlay,
+                    colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Amber, contentColor = ObsidianColors.OnAmber),
+                    modifier = Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) { Text("立即播放", fontWeight = FontWeight.Bold) }
+                OutlinedButton(
+                    onClick = onDetail,
+                    modifier = Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) {
+                    Text("查看详情", color = ObsidianColors.TextPrimary)
+                }
+                OutlinedButton(
+                    onClick = onEdit,
+                    modifier = Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) {
+                    Text("编辑片名 / 海报 / 简介", color = ObsidianColors.AmberBright)
+                }
+                OutlinedButton(
+                    onClick = onDelete,
+                    border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) {
+                    Text("从本地片库移除", color = ObsidianColors.Error)
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))) { Text("关闭", color = ObsidianColors.TextMuted) }
+        }
+    )
+}
+
+@Composable
+private fun HomeDeleteConfirmDialog(
+    item: MediaItem,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ObsidianColors.Surface,
+        title = { Text("从本地片库移除？", color = ObsidianColors.TextPrimary) },
+        text = { Text("仅移除本地索引与记录，不会删除网盘原文件：《${item.title}》", color = ObsidianColors.TextSecondary) },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Error, contentColor = Color.White),
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+            ) { Text("确认移除") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))) { Text("取消", color = ObsidianColors.TextSecondary) }
+        }
+    )
 }
 
 /* ==================== Continue Watching Tab ==================== */
@@ -471,9 +1054,11 @@ fun ContinueWatchingScreen(
     progressMap: Map<String, WatchProgress>,
     store: AppStore,
     adaptive: AdaptiveLayout,
+    contentFocusRequester: FocusRequester? = null,
     onPlayItem: (MediaItem, String) -> Unit,
     onOpenDetail: (MediaItem) -> Unit,
-    onRemoveProgress: (String) -> Unit
+    onRemoveProgress: (String) -> Unit,
+    onBrowseLibrary: () -> Unit = {}
 ) {
     val entries = remember(library, progressMap) {
         val byId = library.associateBy { it.id }
@@ -514,17 +1099,34 @@ fun ContinueWatchingScreen(
                     Text("还没有观看记录", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(4.dp))
                     Text("开始观看任意影片后，这里会自动记录续播进度", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(16.dp))
+                    OutlinedButton(
+                        onClick = onBrowseLibrary,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f)),
+                        modifier = Modifier
+                            .optionalFocusRequester(contentFocusRequester)
+                            .tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) {
+                        Text("前往片库挑选影片", color = ObsidianColors.AmberBright, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(adaptive.continueGridColumns),
-                contentPadding = PaddingValues(horizontal = hPad, vertical = 8.dp),
+                contentPadding = PaddingValues(
+                    start = hPad,
+                    end = hPad,
+                    top = 8.dp,
+                    bottom = if (adaptive.isTv) 72.dp else 24.dp
+                ),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(entries, key = { it.first.id }) { (item, prog) ->
+                items(entries.size, key = { idx -> entries[idx].first.id }) { idx ->
+                    val (item, prog) = entries[idx]
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         ContinueWatchingCard(
                             item = item,
@@ -532,9 +1134,13 @@ fun ContinueWatchingScreen(
                             store = store,
                             onPlay = { onPlayItem(item, prog.fid.ifBlank { item.defaultFid }) },
                             onOpenDetail = { onOpenDetail(item) },
+                            primaryFocusRequester = if (idx == 0) contentFocusRequester else null,
                             modifier = Modifier.weight(1f)
                         )
-                        IconButton(onClick = { onRemoveProgress(item.id) }) {
+                        IconButton(
+                            onClick = { onRemoveProgress(item.id) },
+                            modifier = Modifier.tvFocusHighlight(CircleShape)
+                        ) {
                             Icon(
                                 Icons.Rounded.DeleteOutline,
                                 contentDescription = "删除记录",
@@ -550,6 +1156,12 @@ fun ContinueWatchingScreen(
 
 /* ==================== Cloud Drive Folder Browser ==================== */
 
+private data class CloudDirNavState(
+    val firstVisibleIndex: Int = 0,
+    val firstVisibleOffset: Int = 0,
+    val focusedFid: String? = null
+)
+
 @Composable
 fun CloudBrowserScreen(
     quarkClient: QuarkClient,
@@ -558,8 +1170,13 @@ fun CloudBrowserScreen(
     quarkLoggedIn: Boolean,
     net115LoggedIn: Boolean,
     adaptive: AdaptiveLayout,
+    contentFocusRequester: FocusRequester? = null,
+    isVisible: Boolean = true,
+    sidebarFocusRequester: FocusRequester? = null,
     onLoginClick: (String) -> Unit,
     onSaveRootsAndScan: (List<ScanRoot>) -> Unit,
+    onAppendRootAndScan: (ScanRoot) -> Unit = {},
+    onRemoveSavedRoot: (ScanRoot) -> Unit = {},
     onDirectPlayFile: (QuarkFileEntry) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -567,50 +1184,180 @@ fun CloudBrowserScreen(
         mutableStateOf(if (!quarkLoggedIn && net115LoggedIn) "115" else "quark")
     }
     val providerLoggedIn = if (activeProvider == "115") net115LoggedIn else quarkLoggedIn
-    val breadcrumbs = remember(activeProvider) {
-        mutableStateListOf(ScanRoot("0", if (activeProvider == "115") "115 全部文件" else "夸克全部文件", "/", activeProvider))
+    val providerBreadcrumbs = remember(quarkLoggedIn, net115LoggedIn) {
+        mapOf(
+            "quark" to mutableStateListOf(ScanRoot("0", "夸克全部文件", "/", "quark")),
+            "115" to mutableStateListOf(ScanRoot("0", "115 全部文件", "/", "115"))
+        )
     }
-    var entries by remember { mutableStateOf<List<QuarkFileEntry>>(emptyList()) }
-    var loading by remember { mutableStateOf(false) }
-    var errorMsg by remember { mutableStateOf("") }
+    val providerDirMemory = remember(quarkLoggedIn, net115LoggedIn) {
+        mutableMapOf<String, MutableMap<String, CloudDirNavState>>()
+    }
+    val breadcrumbs = providerBreadcrumbs.getValue(activeProvider)
+    val currentDir = breadcrumbs.last()
+    val dirMemory = providerDirMemory.getOrPut(activeProvider) { mutableMapOf() }
+    val listState = rememberLazyListState()
+    val providerCaches = remember(quarkLoggedIn, net115LoggedIn) {
+        mutableMapOf<String, MutableMap<String, List<QuarkFileEntry>>>()
+    }
+    var pendingRestore by remember(quarkLoggedIn, net115LoggedIn) { mutableStateOf<CloudDirNavState?>(null) }
+    var focusedRowFid by remember(activeProvider, currentDir.fid) { mutableStateOf<String?>(null) }
+    var navFocusRequestToken by remember(quarkLoggedIn, net115LoggedIn) { mutableIntStateOf(0) }
+    var consumedNavToken by remember(quarkLoggedIn, net115LoggedIn) { mutableIntStateOf(-1) }
+    var loadSeq by remember { mutableIntStateOf(0) }
+    var cloudPaneHasFocus by remember { mutableStateOf(false) }
+    val targetRowFocusRequester = remember { FocusRequester() }
+    val backUpFocusRequester = remember { FocusRequester() }
+    val loadingHoldRequester = remember { FocusRequester() }
+
+    // Bind the first rendered list to this directory, even when two cached lists have the same size.
+    val cachedEntries = providerCaches[activeProvider]?.get(currentDir.fid)
+    var entries by remember(activeProvider, currentDir.fid) { mutableStateOf(cachedEntries.orEmpty()) }
+    var loading by remember(activeProvider, currentDir.fid) { mutableStateOf(providerLoggedIn && cachedEntries == null) }
+    var errorMsg by remember(activeProvider, currentDir.fid) { mutableStateOf("") }
     var selectedRoots by remember(config.scanRoots) {
         mutableStateOf(config.scanRoots.associateBy { "${it.provider}:${it.fid}" })
     }
 
-    val currentDir = breadcrumbs.last()
+    fun savePosition(focusedFid: String?) {
+        dirMemory[currentDir.fid] = CloudDirNavState(
+            firstVisibleIndex = listState.firstVisibleItemIndex,
+            firstVisibleOffset = listState.firstVisibleItemScrollOffset,
+            focusedFid = focusedFid
+        )
+    }
 
-    fun loadFolder(dir: ScanRoot) {
-        if (!providerLoggedIn) return
-        loading = true
+    fun switchProvider(provider: String) {
+        if (provider == activeProvider) return
+        if (entries.isNotEmpty()) savePosition(focusedRowFid ?: pendingRestore?.focusedFid)
+        loadSeq++
+        pendingRestore = providerDirMemory[provider]?.get(providerBreadcrumbs.getValue(provider).last().fid)
+        navFocusRequestToken++
+        activeProvider = provider
+    }
+
+    fun navigateIntoDir(entry: QuarkFileEntry) {
+        savePosition(entry.fid)
+        pendingRestore = null
+        navFocusRequestToken++
+        breadcrumbs.add(ScanRoot(entry.fid, entry.name, entry.path, entry.provider))
+    }
+
+    fun navigateBackToIndex(targetIdx: Int) {
+        if (targetIdx !in 0 until breadcrumbs.lastIndex) return
+        val targetDir = breadcrumbs[targetIdx]
+        pendingRestore = dirMemory[targetDir.fid]
+        navFocusRequestToken++
+        while (breadcrumbs.size > targetIdx + 1) {
+            breadcrumbs.removeAt(breadcrumbs.lastIndex)
+        }
+    }
+
+    BackHandler(enabled = isVisible && breadcrumbs.size > 1) {
+        navigateBackToIndex(breadcrumbs.lastIndex - 1)
+    }
+
+    fun loadFolder(dir: ScanRoot, forceRefresh: Boolean = false) {
+        val targetProvider = activeProvider
+        if (dir.provider != targetProvider) return
+        val seq = ++loadSeq
+        fun isCurrent() = seq == loadSeq && targetProvider == activeProvider
+        if (!isCurrent()) return
         errorMsg = ""
+        if (!providerLoggedIn) {
+            entries = emptyList()
+            loading = false
+            return
+        }
+        val dirEntriesCache = providerCaches.getOrPut(targetProvider) { mutableMapOf() }
+        val cached = if (!forceRefresh) dirEntriesCache[dir.fid] else null
+        entries = cached.orEmpty()
+        loading = cached == null
         scope.launch {
             try {
-                val rawList = if (activeProvider == "115") {
+                val rawList = if (targetProvider == "115") {
                     netdisk115Client.listDir(dir.fid)
                 } else {
                     quarkClient.listDir(dir.fid)
                 }
-                entries = rawList.map {
-                    val prefix = if (dir.path == "/") "" else dir.path.trimEnd('/')
-                    it.copy(path = "$prefix/${it.name}", provider = activeProvider)
+                if (!isCurrent()) return@launch
+                val prefix = if (dir.path == "/") "" else dir.path.trimEnd('/')
+                val mapped = rawList.map {
+                    it.copy(path = "$prefix/${it.name}", provider = targetProvider)
                 }
+                dirEntriesCache[dir.fid] = mapped
+                entries = mapped
             } catch (e: Exception) {
-                errorMsg = e.message ?: "读取目录失败"
+                if (isCurrent() && cached == null) {
+                    errorMsg = e.message ?: "读取目录失败"
+                }
             } finally {
-                loading = false
+                if (isCurrent()) {
+                    loading = false
+                }
             }
         }
     }
 
-    LaunchedEffect(activeProvider, providerLoggedIn, currentDir.fid) {
-        entries = emptyList()
-        errorMsg = ""
-        if (providerLoggedIn) loadFolder(currentDir)
+    LaunchedEffect(activeProvider, quarkLoggedIn, net115LoggedIn, currentDir.fid) {
+        loadFolder(currentDir)
+    }
+
+    val navToken = navFocusRequestToken
+    LaunchedEffect(activeProvider, loading, navToken, isVisible) {
+        if (isVisible && loading && adaptive.isTv && navToken != consumedNavToken && cloudPaneHasFocus) {
+            runCatching { loadingHoldRequester.requestFocus() }
+        }
+    }
+
+    val targetFocusIndex = remember(entries, pendingRestore) {
+        val saved = pendingRestore
+        val fid = saved?.focusedFid
+        if (fid != null) entries.indexOfFirst { it.fid == fid }.coerceAtLeast(0)
+        else (saved?.firstVisibleIndex ?: 0).coerceAtMost(entries.lastIndex.coerceAtLeast(0))
+    }
+    // A cache refresh can change the list while the focus request is pending.
+    LaunchedEffect(activeProvider, currentDir.fid, loading, navToken, isVisible) {
+        if (!providerLoggedIn || loading || !isVisible || navToken == consumedNavToken) return@LaunchedEffect
+        val requestFocus = adaptive.isTv && cloudPaneHasFocus
+        if (entries.isNotEmpty()) {
+            val saved = pendingRestore
+            if (saved != null) {
+                listState.scrollToItem(
+                    saved.firstVisibleIndex.coerceIn(0, entries.lastIndex),
+                    saved.firstVisibleOffset
+                )
+                if (listState.layoutInfo.visibleItemsInfo.none { it.index == targetFocusIndex }) {
+                    listState.scrollToItem((targetFocusIndex - 1).coerceAtLeast(0), 0)
+                }
+            } else if (navToken > 0) {
+                listState.scrollToItem(0, 0)
+            }
+            if (requestFocus) {
+                for (waitMs in longArrayOf(30L, 70L, 120L, 180L)) {
+                    delay(waitMs)
+                    if (runCatching { targetRowFocusRequester.requestFocus() }.isSuccess) break
+                }
+            }
+        } else if (requestFocus && breadcrumbs.size > 1) {
+            delay(50L)
+            runCatching { backUpFocusRequester.requestFocus() }
+        }
+        consumedNavToken = navToken
     }
 
     val hPad = adaptive.horizontalPadding
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .onFocusChanged { cloudPaneHasFocus = it.hasFocus }
+    ) {
+        LaunchedEffect(cloudPaneHasFocus) {
+            if (!cloudPaneHasFocus && entries.isNotEmpty()) {
+                savePosition(focusedRowFid ?: pendingRestore?.focusedFid)
+            }
+        }
         // Header + Action button
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -634,23 +1381,37 @@ fun CloudBrowserScreen(
                 )
             }
             if (providerLoggedIn) {
-                Button(
-                    onClick = {
-                        val list = if (selectedRoots.isEmpty()) listOf(currentDir) else selectedRoots.values.toList()
-                        onSaveRootsAndScan(list)
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ObsidianColors.Amber,
-                        contentColor = ObsidianColors.OnAmber
-                    ),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Icon(Icons.Rounded.Sync, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        if (selectedRoots.isEmpty()) "同步当前目录" else "保存并同步 (${selectedRoots.size})",
-                        fontWeight = FontWeight.Bold
-                    )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { onAppendRootAndScan(currentDir) },
+                        border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.65f)),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) {
+                        Icon(Icons.Rounded.Add, null, tint = ObsidianColors.AmberBright, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("追加此目录", color = ObsidianColors.AmberBright, fontWeight = FontWeight.SemiBold)
+                    }
+                    Button(
+                        onClick = {
+                            val list = if (selectedRoots.isEmpty()) listOf(currentDir) else selectedRoots.values.toList()
+                            onSaveRootsAndScan(list)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ObsidianColors.Amber,
+                            contentColor = ObsidianColors.OnAmber
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) {
+                        Icon(Icons.Rounded.Sync, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (selectedRoots.isEmpty()) "扫描本目录" else "同步所选 (${selectedRoots.size})",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }
@@ -665,8 +1426,12 @@ fun CloudBrowserScreen(
         ) {
             FilterChip(
                 selected = activeProvider == "quark",
-                onClick = { activeProvider = "quark" },
+                onClick = { switchProvider("quark") },
                 label = { Text(if (quarkLoggedIn) "夸克网盘 · 已连" else "夸克网盘") },
+                modifier = Modifier
+                    .let { m -> if (providerLoggedIn && entries.isEmpty()) m.optionalFocusRequester(contentFocusRequester) else m }
+                    .let { m -> if (sidebarFocusRequester != null) m.focusProperties { left = sidebarFocusRequester } else m }
+                    .tvFocusHighlight(RoundedCornerShape(8.dp)),
                 colors = FilterChipDefaults.filterChipColors(
                     selectedContainerColor = ObsidianColors.AmberDim,
                     selectedLabelColor = ObsidianColors.AmberBright,
@@ -676,8 +1441,9 @@ fun CloudBrowserScreen(
             )
             FilterChip(
                 selected = activeProvider == "115",
-                onClick = { activeProvider = "115" },
+                onClick = { switchProvider("115") },
                 label = { Text(if (net115LoggedIn) "115 网盘 · 已连" else "115 网盘") },
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
                 colors = FilterChipDefaults.filterChipColors(
                     selectedContainerColor = ObsidianColors.AmberDim,
                     selectedLabelColor = ObsidianColors.AmberBright,
@@ -687,10 +1453,39 @@ fun CloudBrowserScreen(
             )
         }
 
+        // Saved scan root chips for quick inspection & removal
+        if (config.scanRoots.isNotEmpty()) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(horizontal = hPad),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+            ) {
+                items(config.scanRoots, key = { "${it.provider}:${it.fid}" }) { sr ->
+                    FilterChip(
+                        selected = true,
+                        onClick = { onRemoveSavedRoot(sr) },
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
+                        label = {
+                            Text("${if (sr.provider == "115") "[115]" else "[夸克]"} ${sr.name}")
+                        },
+                        trailingIcon = {
+                            Icon(Icons.Rounded.Close, contentDescription = "移除目录", modifier = Modifier.size(15.dp))
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ObsidianColors.SurfaceElevated,
+                            selectedLabelColor = ObsidianColors.TextPrimary
+                        )
+                    )
+                }
+            }
+        }
+
         if (!providerLoggedIn) {
             Box(modifier = Modifier.fillMaxSize().padding(hPad), contentAlignment = Alignment.Center) {
                 EmptyLibraryPrompt(
                     loggedIn = false,
+                    primaryFocusRequester = contentFocusRequester,
+                    providerLabel = if (activeProvider == "115") "115 网盘" else "夸克网盘",
                     onLoginClick = { onLoginClick(activeProvider) },
                     onChooseFolders = {},
                     onScanAll = {}
@@ -699,7 +1494,7 @@ fun CloudBrowserScreen(
             return
         }
 
-        // Breadcrumb Navigation Bar
+        // Breadcrumb Navigation Bar with Back button
         LazyRow(
             contentPadding = PaddingValues(horizontal = hPad),
             verticalAlignment = Alignment.CenterVertically,
@@ -708,6 +1503,26 @@ fun CloudBrowserScreen(
                 .background(ObsidianColors.Surface)
                 .padding(vertical = 8.dp)
         ) {
+            if (breadcrumbs.size > 1) {
+                item {
+                    OutlinedButton(
+                        onClick = { navigateBackToIndex(breadcrumbs.lastIndex - 1) },
+                        border = BorderStroke(1.dp, ObsidianColors.Border),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier
+                            .padding(end = 8.dp)
+                            .height(30.dp)
+                            .focusRequester(backUpFocusRequester)
+                            .let { m -> if (sidebarFocusRequester != null) m.focusProperties { left = sidebarFocusRequester } else m }
+                            .tvFocusHighlight(RoundedCornerShape(8.dp))
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, null, tint = ObsidianColors.AmberBright, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("返回上一级", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
             items(breadcrumbs.size) { index ->
                 val crumb = breadcrumbs[index]
                 val isLast = index == breadcrumbs.lastIndex
@@ -719,9 +1534,7 @@ fun CloudBrowserScreen(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .clickable(enabled = !isLast) {
-                                while (breadcrumbs.size > index + 1) {
-                                    breadcrumbs.removeAt(breadcrumbs.lastIndex)
-                                }
+                                navigateBackToIndex(index)
                             }
                             .padding(horizontal = 6.dp, vertical = 4.dp)
                     )
@@ -740,7 +1553,13 @@ fun CloudBrowserScreen(
 
         when {
             loading -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .focusRequester(loadingHoldRequester)
+                        .focusable(),
+                    contentAlignment = Alignment.Center
+                ) {
                     CircularProgressIndicator(color = ObsidianColors.Amber)
                 }
             }
@@ -749,7 +1568,13 @@ fun CloudBrowserScreen(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(errorMsg, color = ObsidianColors.Error)
                         Spacer(Modifier.height(12.dp))
-                        OutlinedButton(onClick = { loadFolder(currentDir) }) {
+                        OutlinedButton(
+                            onClick = {
+                                navFocusRequestToken++
+                                loadFolder(currentDir, forceRefresh = true)
+                            },
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                        ) {
                             Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("重新加载", color = ObsidianColors.TextPrimary)
@@ -764,96 +1589,144 @@ fun CloudBrowserScreen(
             }
             else -> {
                 LazyColumn(
-                    contentPadding = PaddingValues(horizontal = hPad, vertical = 10.dp),
+                    state = listState,
+                    contentPadding = PaddingValues(
+                        start = hPad,
+                        end = hPad,
+                        top = 10.dp,
+                        bottom = if (adaptive.isTv) 88.dp else 24.dp
+                    ),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(entries, key = { "${it.provider}:${it.fid}" }) { entry ->
-                        val isVideo = !entry.isDir && MediaParser.isVideo(entry.name)
-                        val isSub = !entry.isDir && MediaParser.isSubtitle(entry.name)
+                    items(entries.size, key = { idx -> "${entries[idx].provider}:${entries[idx].fid}" }) { idx ->
+                        val entry = entries[idx]
                         val rootKey = "${entry.provider}:${entry.fid}"
                         val checked = selectedRoots.containsKey(rootKey)
-
-                        Surface(
-                            onClick = {
-                                when {
-                                    entry.isDir -> breadcrumbs.add(ScanRoot(entry.fid, entry.name, entry.path, entry.provider))
-                                    isVideo -> onDirectPlayFile(entry)
-                                }
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            color = ObsidianColors.Surface,
-                            border = BorderStroke(
-                                1.dp,
-                                if (checked) ObsidianColors.Amber.copy(alpha = 0.65f) else ObsidianColors.BorderSubtle
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
-                            ) {
-                                Icon(
-                                    imageVector = when {
-                                        entry.isDir -> Icons.Rounded.Folder
-                                        isVideo -> Icons.Rounded.Movie
-                                        isSub -> Icons.Rounded.Subtitles
-                                        else -> Icons.Rounded.Folder
-                                    },
-                                    contentDescription = null,
-                                    tint = when {
-                                        entry.isDir -> ObsidianColors.Amber
-                                        isVideo -> ObsidianColors.Info
-                                        isSub -> ObsidianColors.Success
-                                        else -> ObsidianColors.TextMuted
-                                    },
-                                    modifier = Modifier.size(26.dp)
-                                )
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = entry.name,
-                                        color = ObsidianColors.TextPrimary,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    val sub = when {
-                                        entry.isDir -> "文件夹 · 点击进入"
-                                        isVideo -> "${formatFileSize(entry.size)} · 点击直接播放"
-                                        isSub -> "外挂字幕 · ${formatFileSize(entry.size)}"
-                                        else -> formatFileSize(entry.size)
-                                    }
-                                    Text(sub, color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelSmall)
-                                }
-
-                                if (entry.isDir) {
-                                    IconButton(
-                                        onClick = {
-                                            selectedRoots = selectedRoots.toMutableMap().apply {
-                                                if (checked) remove(rootKey)
-                                                else put(rootKey, ScanRoot(entry.fid, entry.name, entry.path, entry.provider))
-                                            }
-                                        }
-                                    ) {
-                                        Icon(
-                                            imageVector = if (checked) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                                            contentDescription = "选为影视目录",
-                                            tint = if (checked) ObsidianColors.Amber else ObsidianColors.TextMuted
-                                        )
-                                    }
-                                } else if (isVideo) {
-                                    Icon(
-                                        Icons.Rounded.PlayCircle,
-                                        contentDescription = "播放",
-                                        tint = ObsidianColors.Amber,
-                                        modifier = Modifier.size(24.dp)
-                                    )
+                        val isTargetRow = idx == targetFocusIndex
+                        CloudBrowserEntryRow(
+                            entry = entry,
+                            checked = checked,
+                            rowFocusRequester = if (isTargetRow) targetRowFocusRequester else null,
+                            onFocused = { focusedRowFid = entry.fid },
+                            contentFocusRequester = if (isTargetRow) contentFocusRequester else null,
+                            sidebarFocusRequester = sidebarFocusRequester,
+                            onEnterDir = { navigateIntoDir(entry) },
+                            onDirectPlay = { onDirectPlayFile(entry) },
+                            onToggleRoot = {
+                                selectedRoots = selectedRoots.toMutableMap().apply {
+                                    if (checked) remove(rootKey)
+                                    else put(rootKey, ScanRoot(entry.fid, entry.name, entry.path, entry.provider))
                                 }
                             }
-                        }
+                        )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudBrowserEntryRow(
+    entry: QuarkFileEntry,
+    checked: Boolean,
+    rowFocusRequester: FocusRequester?,
+    onFocused: () -> Unit,
+    contentFocusRequester: FocusRequester?,
+    sidebarFocusRequester: FocusRequester?,
+    onEnterDir: () -> Unit,
+    onDirectPlay: () -> Unit,
+    onToggleRoot: () -> Unit
+) {
+    val isVideo = !entry.isDir && MediaParser.isVideoOrDisc(entry.name)
+    val isSub = !entry.isDir && MediaParser.isSubtitle(entry.name)
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Surface(
+            onClick = {
+                when {
+                    entry.isDir -> onEnterDir()
+                    isVideo -> onDirectPlay()
+                }
+            },
+            shape = RoundedCornerShape(12.dp),
+            color = ObsidianColors.Surface,
+            border = BorderStroke(
+                1.dp,
+                if (checked) ObsidianColors.Amber.copy(alpha = 0.65f) else ObsidianColors.BorderSubtle
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .onFocusChanged { if (it.isFocused) onFocused() }
+                .optionalFocusRequester(rowFocusRequester)
+                .optionalFocusRequester(contentFocusRequester)
+                .let { m -> if (sidebarFocusRequester != null) m.focusProperties { left = sidebarFocusRequester } else m }
+                .tvFocusHighlight(RoundedCornerShape(12.dp), focusedScale = 1.015f)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Icon(
+                    imageVector = when {
+                        entry.isDir -> Icons.Rounded.Folder
+                        isVideo -> Icons.Rounded.Movie
+                        isSub -> Icons.Rounded.Subtitles
+                        else -> Icons.Rounded.Folder
+                    },
+                    contentDescription = null,
+                    tint = when {
+                        entry.isDir -> ObsidianColors.Amber
+                        isVideo -> ObsidianColors.Info
+                        isSub -> ObsidianColors.Success
+                        else -> ObsidianColors.TextMuted
+                    },
+                    modifier = Modifier.size(26.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = entry.name,
+                        color = ObsidianColors.TextPrimary,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val sub = when {
+                        entry.isDir -> "文件夹 · 点击进入"
+                        isVideo -> "${formatFileSize(entry.size)} · 点击直接播放"
+                        isSub -> "外挂字幕 · ${formatFileSize(entry.size)}"
+                        else -> formatFileSize(entry.size)
+                    }
+                    Text(sub, color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelSmall)
+                }
+
+                if (isVideo) {
+                    Icon(
+                        Icons.Rounded.PlayCircle,
+                        contentDescription = "播放",
+                        tint = ObsidianColors.Amber,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+        }
+
+        if (entry.isDir) {
+            IconButton(
+                onClick = onToggleRoot,
+                modifier = Modifier.tvFocusHighlight(CircleShape)
+            ) {
+                Icon(
+                    imageVector = if (checked) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                    contentDescription = "选为影视目录",
+                    tint = if (checked) ObsidianColors.Amber else ObsidianColors.TextMuted
+                )
             }
         }
     }
@@ -869,6 +1742,9 @@ fun SettingsScreen(
     quarkLoggedIn: Boolean,
     net115LoggedIn: Boolean,
     adaptive: AdaptiveLayout,
+    externalPlayers: List<ExternalPlayerOption> = emptyList(),
+    contentFocusRequester: FocusRequester? = null,
+    sidebarFocusRequester: FocusRequester? = null,
     onLoginClick: (String) -> Unit,
     onLogoutQuarkClick: () -> Unit,
     onLogout115Click: () -> Unit,
@@ -876,17 +1752,52 @@ fun SettingsScreen(
     onUpdateSmartIntentFilter: (Boolean) -> Unit,
     onUpdatePreferOriginalStream: (Boolean) -> Unit,
     onUpdatePrefs: ((PlayerPrefs) -> PlayerPrefs) -> Unit,
+    onUpdateTmdbConfig: (Boolean, String, String, String) -> Unit = { _, _, _, _ -> },
+    onTestTmdb: suspend (String, String) -> Pair<Boolean, String> = { _, _ -> false to "" },
+    onLanSyncPull: suspend (String) -> SyncResultSummary = { SyncResultSummary(0, 0, 0) },
+    onExportSyncJson: () -> Unit = {},
+    onImportSyncJson: () -> Unit = {},
+    onToggleAutoCloudSync: (Boolean) -> Unit = {},
+    onCloudSyncNow: suspend () -> String = { "" },
     onSyncNow: () -> Unit,
     onDeepReorganize: () -> Unit,
     onEnrichPosters: () -> Unit,
     onClearCovers: () -> Unit,
     onClearLibrary: () -> Unit,
     checkingUpdate: Boolean,
+    availableUpdate: AppUpdateInfo? = null,
     onCheckUpdate: () -> Unit
 ) {
     val loggedIn = quarkLoggedIn || net115LoggedIn
     val hPad = adaptive.horizontalPadding
     val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val view = LocalView.current
+    LaunchedEffect(scroll.isScrollInProgress) {
+        if (scroll.isScrollInProgress && !adaptive.isTv) {
+            keyboardController?.hide()
+            hideSoftKeyboard(view, clearViewFocus = false)
+        }
+    }
+
+    var preferTmdb by remember(config.preferTmdbScraper) { mutableStateOf(config.preferTmdbScraper) }
+    var tmdbApiKeyInput by remember(config.tmdbApiKey) { mutableStateOf(config.tmdbApiKey) }
+    var tmdbApiBaseInput by remember(config.tmdbApiBase) { mutableStateOf(config.tmdbApiBase) }
+    var tmdbImageBaseInput by remember(config.tmdbImageBase) { mutableStateOf(config.tmdbImageBase) }
+    var tmdbTestMsg by remember { mutableStateOf("") }
+    var testingTmdb by remember { mutableStateOf(false) }
+
+    var lanSyncUrlInput by remember { mutableStateOf("") }
+    var lanSyncMsg by remember { mutableStateOf("") }
+    var lanSyncing by remember { mutableStateOf(false) }
+    var autoCloudSync by remember(config.autoCloudSync) { mutableStateOf(config.autoCloudSync) }
+    var cloudSyncing by remember { mutableStateOf(false) }
+    var cloudSyncMsg by remember { mutableStateOf("") }
+
+    fun Modifier.leftToSidebar(): Modifier =
+        if (sidebarFocusRequester != null) this.focusProperties { left = sidebarFocusRequester } else this
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -949,7 +1860,11 @@ fun SettingsScreen(
                         OutlinedButton(
                             onClick = onLogoutQuarkClick,
                             border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.5f)),
-                            shape = RoundedCornerShape(10.dp)
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .optionalFocusRequester(contentFocusRequester)
+                                .leftToSidebar()
+                                .tvFocusHighlight(RoundedCornerShape(10.dp))
                         ) {
                             Icon(Icons.AutoMirrored.Rounded.Logout, null, tint = ObsidianColors.Error, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
@@ -962,7 +1877,11 @@ fun SettingsScreen(
                                 containerColor = ObsidianColors.Amber,
                                 contentColor = ObsidianColors.OnAmber
                             ),
-                            shape = RoundedCornerShape(10.dp)
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .optionalFocusRequester(contentFocusRequester)
+                                .leftToSidebar()
+                                .tvFocusHighlight(RoundedCornerShape(10.dp))
                         ) {
                             Text("登录夸克", fontWeight = FontWeight.Bold)
                         }
@@ -1018,7 +1937,10 @@ fun SettingsScreen(
                         OutlinedButton(
                             onClick = onLogout115Click,
                             border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.5f)),
-                            shape = RoundedCornerShape(10.dp)
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .leftToSidebar()
+                                .tvFocusHighlight(RoundedCornerShape(10.dp))
                         ) {
                             Icon(Icons.AutoMirrored.Rounded.Logout, null, tint = ObsidianColors.Error, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
@@ -1031,7 +1953,10 @@ fun SettingsScreen(
                                 containerColor = ObsidianColors.Amber,
                                 contentColor = ObsidianColors.OnAmber
                             ),
-                            shape = RoundedCornerShape(10.dp)
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .leftToSidebar()
+                                .tvFocusHighlight(RoundedCornerShape(10.dp))
                         ) {
                             Text("连接 115", fontWeight = FontWeight.Bold)
                         }
@@ -1052,14 +1977,16 @@ fun SettingsScreen(
                     title = "智能影视意图识别与杂项过滤",
                     subtitle = "自动过滤花絮/预告/录屏/课程/蓝光碎片，严控置信度杜绝乱匹配陌生电影",
                     checked = config.smartIntentFilter,
-                    onCheckedChange = onUpdateSmartIntentFilter
+                    onCheckedChange = onUpdateSmartIntentFilter,
+                    leftFocusRequester = sidebarFocusRequester
                 )
 
                 SettingsToggleRow(
                     title = "同步时自动匹配豆瓣 / 猫眼高清海报",
                     subtitle = "包含豆瓣评分、剧情简介、演职员与高清竖版封面",
                     checked = config.autoMatch,
-                    onCheckedChange = onUpdateAutoMatch
+                    onCheckedChange = onUpdateAutoMatch,
+                    leftFocusRequester = sidebarFocusRequester
                 )
 
                 Spacer(Modifier.height(12.dp))
@@ -1075,7 +2002,7 @@ fun SettingsScreen(
                             contentColor = ObsidianColors.OnAmber
                         ),
                         shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).leftToSidebar().tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
                         Icon(Icons.Rounded.Sync, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -1086,7 +2013,7 @@ fun SettingsScreen(
                         onClick = onEnrichPosters,
                         border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.5f)),
                         shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
                         Icon(Icons.Rounded.AutoAwesome, null, tint = ObsidianColors.Amber, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -1096,15 +2023,206 @@ fun SettingsScreen(
 
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TextButton(enabled = loggedIn, onClick = onDeepReorganize) {
+                    TextButton(enabled = loggedIn, onClick = onDeepReorganize, modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))) {
                         Text("深度智能重整片库", color = ObsidianColors.AmberBright)
                     }
-                    TextButton(onClick = onClearCovers) {
+                    TextButton(onClick = onClearCovers, modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))) {
                         Text("清理海报缓存", color = ObsidianColors.TextSecondary)
                     }
-                    TextButton(onClick = onClearLibrary) {
+                    TextButton(onClick = onClearLibrary, modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))) {
                         Text("清空本地片库 ($libraryCount)", color = ObsidianColors.Error)
                     }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // TMDB CN Scraper Card
+            SettingsCard(title = "TMDB CN 优化刮削器（免 Host 国内直连）") {
+                SettingsToggleRow(
+                    title = "优先使用 TMDB CN 中文刮削",
+                    subtitle = "直连 api.tmdb.org，支持电影系列合集自动归集与 4x 并发提速；留空 Key 时自动回退豆瓣 / 猫眼",
+                    checked = preferTmdb,
+                    onCheckedChange = { v ->
+                        preferTmdb = v
+                        onUpdateTmdbConfig(v, tmdbApiKeyInput, tmdbApiBaseInput, tmdbImageBaseInput)
+                    },
+                    leftFocusRequester = sidebarFocusRequester
+                )
+                Spacer(Modifier.height(8.dp))
+                TvSafeTextField(
+                    value = tmdbApiKeyInput,
+                    onValueChange = { tmdbApiKeyInput = it },
+                    label = "TMDB API Key (v3) 或 Read Access Token (v4)",
+                    isTv = adaptive.isTv,
+                    modifier = Modifier.fillMaxWidth().leftToSidebar()
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    TvSafeTextField(
+                        value = tmdbApiBaseInput,
+                        onValueChange = { tmdbApiBaseInput = it },
+                        label = "API Base",
+                        isTv = adaptive.isTv,
+                        modifier = Modifier.weight(1f).leftToSidebar()
+                    )
+                    TvSafeTextField(
+                        value = tmdbImageBaseInput,
+                        onValueChange = { tmdbImageBaseInput = it },
+                        label = "图片 CDN Base",
+                        isTv = adaptive.isTv,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (tmdbTestMsg.isNotBlank()) {
+                    Text(
+                        text = tmdbTestMsg,
+                        color = if (tmdbTestMsg.contains("成功") || tmdbTestMsg.contains("已保存")) ObsidianColors.Success else ObsidianColors.AmberBright,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = {
+                            if (!adaptive.isTv) focusManager.clearFocus()
+                            keyboardController?.hide()
+                            hideSoftKeyboard(view, clearViewFocus = false)
+                            onUpdateTmdbConfig(preferTmdb, tmdbApiKeyInput, tmdbApiBaseInput, tmdbImageBaseInput)
+                            tmdbTestMsg = "已保存 TMDB 配置"
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Amber, contentColor = ObsidianColors.OnAmber),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) { Text("保存 TMDB 设置", fontWeight = FontWeight.Bold) }
+                    OutlinedButton(
+                        enabled = !testingTmdb,
+                        onClick = {
+                            if (!adaptive.isTv) focusManager.clearFocus()
+                            keyboardController?.hide()
+                            hideSoftKeyboard(view, clearViewFocus = false)
+                            testingTmdb = true
+                            tmdbTestMsg = "正在测试连通性…"
+                            scope.launch {
+                                val (_, msg) = onTestTmdb(tmdbApiKeyInput, tmdbApiBaseInput)
+                                tmdbTestMsg = msg
+                                testingTmdb = false
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, ObsidianColors.Border),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) { Text(if (testingTmdb) "测试中…" else "测试连通性", color = ObsidianColors.TextPrimary) }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // Cross-device Account + LAN Sync Card
+            SettingsCard(title = "跨端账号互通与局域网同步") {
+                Text(
+                    text = "登录同一夸克账号自动互通片库、手动海报匹配与观看进度（存入网盘 QuarkBox同步 目录，严格不含任何 Cookie 或 Key）",
+                    color = ObsidianColors.TextSecondary,
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Spacer(Modifier.height(8.dp))
+                SettingsToggleRow(
+                    title = "账号云端自动互通",
+                    subtitle = "启动与登录后自动拉取云端片库/进度，扫描、编辑与播放结束自动上传更新",
+                    checked = autoCloudSync,
+                    onCheckedChange = { v ->
+                        autoCloudSync = v
+                        onToggleAutoCloudSync(v)
+                    },
+                    leftFocusRequester = sidebarFocusRequester
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    enabled = quarkLoggedIn && !cloudSyncing,
+                    onClick = {
+                        cloudSyncing = true
+                            cloudSyncMsg = "正在双向同步夸克云端片库与进度…"
+                        scope.launch {
+                                cloudSyncMsg = runCatching { onCloudSyncNow() }.getOrElse { "云端同步失败：${it.message}" }
+                            cloudSyncing = false
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Amber, contentColor = ObsidianColors.OnAmber),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth().leftToSidebar().tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) {
+                    Icon(Icons.Rounded.Sync, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (cloudSyncing) "正在云端同步…" else "立即云端双向同步", fontWeight = FontWeight.Bold)
+                }
+                if (cloudSyncMsg.isNotBlank()) {
+                    Text(
+                        text = cloudSyncMsg,
+                        color = if (cloudSyncMsg.contains("完成")) ObsidianColors.Success else ObsidianColors.AmberBright,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                TvSafeTextField(
+                    value = lanSyncUrlInput,
+                    onValueChange = { lanSyncUrlInput = it },
+                    label = "电脑端局域网同步地址",
+                    placeholder = "http://192.168.x.x:端口/sync?pin=xxxxxx",
+                    isTv = adaptive.isTv,
+                    modifier = Modifier.fillMaxWidth().leftToSidebar()
+                )
+                if (lanSyncMsg.isNotBlank()) {
+                    Text(
+                        text = lanSyncMsg,
+                        color = if (lanSyncMsg.contains("完成")) ObsidianColors.Success else ObsidianColors.AmberBright,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        enabled = !lanSyncing && lanSyncUrlInput.isNotBlank(),
+                        onClick = {
+                            lanSyncing = true
+                            lanSyncMsg = "正在从电脑拉取片库与自定义海报…"
+                            scope.launch {
+                                runCatching { onLanSyncPull(lanSyncUrlInput) }
+                                    .onSuccess { res ->
+                                        lanSyncMsg = "同步完成：合并 ${res.mergedItems} 部影视，${res.mergedProgress} 条进度，${res.downloadedCovers} 张海报"
+                                    }
+                                    .onFailure { err ->
+                                        lanSyncMsg = "同步失败：${err.message ?: "请检查同一 Wi-Fi 与地址"}"
+                                    }
+                                lanSyncing = false
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Amber, contentColor = ObsidianColors.OnAmber),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) {
+                        Icon(Icons.Rounded.CloudDownload, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("从电脑拉取", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = onExportSyncJson,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, ObsidianColors.Border),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) {
+                        Icon(Icons.Rounded.UploadFile, null, tint = ObsidianColors.TextPrimary, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("导出 JSON", color = ObsidianColors.TextPrimary)
+                    }
+                    OutlinedButton(
+                        onClick = onImportSyncJson,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, ObsidianColors.Border),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) { Text("导入 JSON", color = ObsidianColors.TextPrimary) }
                 }
             }
 
@@ -1129,6 +2247,7 @@ fun SettingsScreen(
                             selected = sel,
                             onClick = { onUpdatePrefs { it.copy(preferredResolution = key) } },
                             label = { Text(label) },
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = ObsidianColors.AmberDim,
                                 selectedLabelColor = ObsidianColors.AmberBright,
@@ -1150,6 +2269,7 @@ fun SettingsScreen(
                             selected = sel,
                             onClick = { onUpdatePrefs { it.copy(subtitleSizeSp = sp) } },
                             label = { Text(label) },
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = ObsidianColors.AmberDim,
                                 selectedLabelColor = ObsidianColors.AmberBright,
@@ -1165,26 +2285,66 @@ fun SettingsScreen(
                     title = "默认优先「原画直链」播放",
                     subtitle = "保留 MKV/MP4 内嵌多国字幕、次音轨与杜比视界原画，避免网盘转码剥离内嵌字幕",
                     checked = config.preferOriginalStream,
-                    onCheckedChange = onUpdatePreferOriginalStream
+                    onCheckedChange = onUpdatePreferOriginalStream,
+                    leftFocusRequester = sidebarFocusRequester
                 )
                 SettingsToggleRow(
                     title = "剧集自动连播下一集",
                     subtitle = "单集播完后自动倒计时切换至下一集",
                     checked = prefs.autoPlayNext,
-                    onCheckedChange = { v -> onUpdatePrefs { it.copy(autoPlayNext = v) } }
+                    onCheckedChange = { v -> onUpdatePrefs { it.copy(autoPlayNext = v) } },
+                    leftFocusRequester = sidebarFocusRequester
                 )
                 SettingsToggleRow(
                     title = "手机进入播放页自动横屏",
                     subtitle = "平板端默认随设备当前方向自由旋转，手机端自动切换影院横屏",
                     checked = prefs.autoLandscapeOnPhone,
-                    onCheckedChange = { v -> onUpdatePrefs { it.copy(autoLandscapeOnPhone = v) } }
+                    onCheckedChange = { v -> onUpdatePrefs { it.copy(autoLandscapeOnPhone = v) } },
+                    leftFocusRequester = sidebarFocusRequester
                 )
                 SettingsToggleRow(
                     title = "TV / 投影仪大屏遥控模式",
                     subtitle = "电视与投影仪自动开启 10 英尺安全边距与遥控器焦点；普通盒子或平板也可手动启用",
                     checked = prefs.tvModeOverride,
-                    onCheckedChange = { v -> onUpdatePrefs { it.copy(tvModeOverride = v) } }
+                    onCheckedChange = { v -> onUpdatePrefs { it.copy(tvModeOverride = v) } },
+                    leftFocusRequester = sidebarFocusRequester
                 )
+
+                Spacer(Modifier.height(10.dp))
+                Text("默认外部播放器（支持芝杜 / Kodi / Nova / MX / VLC）", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(8.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        val sel = prefs.externalPlayerPackage.isBlank()
+                        FilterChip(
+                            selected = sel,
+                            onClick = { onUpdatePrefs { it.copy(externalPlayerPackage = "") } },
+                            label = { Text("自动 / 弹窗选择") },
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ObsidianColors.AmberDim,
+                                selectedLabelColor = ObsidianColors.AmberBright,
+                                containerColor = ObsidianColors.Card,
+                                labelColor = ObsidianColors.TextSecondary
+                            )
+                        )
+                    }
+                    items(externalPlayers, key = { it.packageName }) { opt ->
+                        val sel = prefs.externalPlayerPackage == opt.packageName
+                        FilterChip(
+                            selected = sel,
+                            onClick = { onUpdatePrefs { it.copy(externalPlayerPackage = opt.packageName) } },
+                            label = { Text(opt.label) },
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ObsidianColors.AmberDim,
+                                selectedLabelColor = ObsidianColors.AmberBright,
+                                containerColor = ObsidianColors.Card,
+                                labelColor = ObsidianColors.TextSecondary
+                            )
+                        )
+                    }
+                }
             }
 
             Spacer(Modifier.height(14.dp))
@@ -1195,6 +2355,7 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
                 ) {
+                    val hasPendingUpd = availableUpdate != null && availableUpdate.hasUpdate
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "QuarkBox Android Native v${BuildConfig.VERSION_NAME}",
@@ -1204,8 +2365,12 @@ fun SettingsScreen(
                         )
                         Spacer(Modifier.height(3.dp))
                         Text(
-                            text = "从 GitHub Releases 自动检查最新版本，确认后一键下载校验并无损覆盖升级",
-                            color = ObsidianColors.TextSecondary,
+                            text = if (hasPendingUpd) {
+                                "发现新版本 v${availableUpdate!!.latestVersion}，点击右侧按钮一键下载安装并保留全部片库数据"
+                            } else {
+                                "从 GitHub Releases 自动检查最新版本，确认后一键下载校验并无损覆盖升级"
+                            },
+                            color = if (hasPendingUpd) ObsidianColors.AmberBright else ObsidianColors.TextSecondary,
                             style = MaterialTheme.typography.labelMedium
                         )
                     }
@@ -1217,7 +2382,8 @@ fun SettingsScreen(
                             containerColor = ObsidianColors.Amber,
                             contentColor = ObsidianColors.OnAmber
                         ),
-                        shape = RoundedCornerShape(10.dp)
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.leftToSidebar().tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
                         if (checkingUpdate) {
                             CircularProgressIndicator(
@@ -1230,7 +2396,7 @@ fun SettingsScreen(
                         } else {
                             Icon(Icons.Rounded.SystemUpdate, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("检查更新", fontWeight = FontWeight.Bold)
+                            Text(if (hasPendingUpd) "更新 v${availableUpdate!!.latestVersion}" else "检查更新", fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -1263,7 +2429,7 @@ fun SettingsScreen(
                 )
             }
 
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(if (adaptive.isTv) 72.dp else 24.dp))
         }
     }
 }
@@ -1294,29 +2460,49 @@ private fun SettingsToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    leftFocusRequester: FocusRequester? = null
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
+    val rowInteraction = remember { MutableInteractionSource() }
+    val rowFocused by rowInteraction.collectIsFocusedAsState()
+    Surface(
+        onClick = { onCheckedChange(!checked) },
+        interactionSource = rowInteraction,
+        shape = RoundedCornerShape(12.dp),
+        color = if (rowFocused) ObsidianColors.CardHover else Color.Transparent,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 6.dp)
+            .padding(vertical = 3.dp)
+            .let { m -> if (leftFocusRequester != null) m.focusProperties { left = leftFocusRequester } else m }
+            .tvFocusHighlight(RoundedCornerShape(12.dp), focusedScale = 1.015f)
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.bodyLarge)
-            Text(subtitle, color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelMedium)
-        }
-        Spacer(Modifier.width(12.dp))
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = ObsidianColors.OnAmber,
-                checkedTrackColor = ObsidianColors.Amber,
-                uncheckedThumbColor = ObsidianColors.TextSecondary,
-                uncheckedTrackColor = ObsidianColors.Card
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    title,
+                    color = if (rowFocused) TvFocusRingColor else ObsidianColors.TextPrimary,
+                    style = MaterialTheme.typography.bodyLarge
+                )
+                Text(subtitle, color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelMedium)
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(
+                checked = checked,
+                onCheckedChange = null,
+                modifier = Modifier.focusProperties { canFocus = false },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = ObsidianColors.OnAmber,
+                    checkedTrackColor = ObsidianColors.Amber,
+                    uncheckedThumbColor = ObsidianColors.TextSecondary,
+                    uncheckedTrackColor = ObsidianColors.Card
+                )
             )
-        )
+        }
     }
 }
 
@@ -1444,7 +2630,8 @@ fun AppUpdateDialog(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = onOpenPermissionSettings,
-                            border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f))
+                            border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f)),
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
                         ) {
                             Text("去授权", color = ObsidianColors.AmberBright)
                         }
@@ -1453,7 +2640,8 @@ fun AppUpdateDialog(
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = ObsidianColors.Amber,
                                 contentColor = ObsidianColors.OnAmber
-                            )
+                            ),
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
                         ) {
                             Text("立即安装", fontWeight = FontWeight.Bold)
                         }
@@ -1465,7 +2653,8 @@ fun AppUpdateDialog(
                         colors = ButtonDefaults.buttonColors(
                             containerColor = ObsidianColors.Amber,
                             contentColor = ObsidianColors.OnAmber
-                        )
+                        ),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
                         Text("立即安装", fontWeight = FontWeight.Bold)
                     }
@@ -1477,7 +2666,8 @@ fun AppUpdateDialog(
                         colors = ButtonDefaults.buttonColors(
                             containerColor = ObsidianColors.Amber,
                             contentColor = ObsidianColors.OnAmber
-                        )
+                        ),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
                         Text(if (downloading) "正在下载…" else "立即更新", fontWeight = FontWeight.Bold)
                     }
@@ -1486,10 +2676,17 @@ fun AppUpdateDialog(
         },
         dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(enabled = !downloading, onClick = onOpenReleasePage) {
+                TextButton(
+                    enabled = !downloading,
+                    onClick = onOpenReleasePage,
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                ) {
                     Text("发布页", color = ObsidianColors.TextSecondary)
                 }
-                TextButton(onClick = onDismiss) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                ) {
                     Text(if (downloading) "取消下载" else "暂不更新", color = ObsidianColors.TextSecondary)
                 }
             }

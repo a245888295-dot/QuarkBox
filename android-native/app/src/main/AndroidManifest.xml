@@ -10,6 +10,25 @@
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
+    <!-- Android 11+ external player package visibility (Zidoo, Kodi, Nova, MX, VLC, Dangbei, mpv) -->
+    <queries>
+        <package android:name="com.zidoo.player" />
+        <package android:name="com.zidoo.videoplayer" />
+        <package android:name="com.android.gallery3d" />
+        <package android:name="org.xbmc.kodi" />
+        <package android:name="org.courville.nova" />
+        <package android:name="com.mxtech.videoplayer.ad" />
+        <package android:name="com.mxtech.videoplayer.pro" />
+        <package android:name="org.videolan.vlc" />
+        <package android:name="com.dangbei.lerad.player" />
+        <package android:name="com.dangbei.player" />
+        <package android:name="is.xyz.mpv" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="video/*" />
+        </intent>
+    </queries>
+
     <application
         android:name=".QuarkBoxApp"
         android:allowBackup="false"
@@ -29,7 +48,7 @@
             android:exported="true"
             android:launchMode="singleTop"
             android:theme="@style/Theme.QuarkBox"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="stateAlwaysHidden|adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -44,6 +63,7 @@
             android:launchMode="singleTop"
             android:resizeableActivity="true"
             android:supportsPictureInPicture="true"
+            android:windowSoftInputMode="stateAlwaysHidden"
             android:theme="@style/Theme.QuarkBox.Player" />
 
         <provider

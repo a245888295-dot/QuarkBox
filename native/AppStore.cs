@@ -10,6 +10,7 @@ namespace QuarkBoxNative
     public class AppStore
     {
         private readonly object _lock = new object();
+        public readonly object LibraryLock = new object();
         private readonly JavaScriptSerializer _json;
 
         public string BaseDir { get; private set; }
@@ -277,8 +278,31 @@ namespace QuarkBoxNative
                 string txt = _json.Serialize(obj);
                 string tmp = file + ".tmp";
                 File.WriteAllText(tmp, txt, new UTF8Encoding(false));
-                if (File.Exists(file)) File.Delete(file);
-                File.Move(tmp, file);
+                bool replaced = false;
+                for (int attempt = 0; attempt < 4 && !replaced; attempt++)
+                {
+                    try
+                    {
+                        if (File.Exists(file)) File.Replace(tmp, file, null);
+                        else File.Move(tmp, file);
+                        replaced = true;
+                    }
+                    catch (IOException)
+                    {
+                        if (attempt == 3) break;
+                        try { System.Threading.Thread.Sleep(30 * (attempt + 1)); } catch { }
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        if (attempt == 3) break;
+                        try { System.Threading.Thread.Sleep(30 * (attempt + 1)); } catch { }
+                    }
+                }
+                if (!replaced)
+                {
+                    try { File.Copy(tmp, file, true); } catch { }
+                    try { File.Delete(tmp); } catch { }
+                }
             }
         }
 
@@ -292,6 +316,15 @@ namespace QuarkBoxNative
             cfg.Cookies115 = JsonHelper.Str(d, "cookies115");
             cfg.LastScanAt = JsonHelper.Long(d, "lastScanAt");
             cfg.PreferOriginalStream = JsonHelper.Bool(d, "preferOriginalStream", false);
+            cfg.TmdbApiKey = JsonHelper.Str(d, "tmdbApiKey");
+            string tApi = JsonHelper.Str(d, "tmdbApiBase");
+            if (!string.IsNullOrEmpty(tApi)) cfg.TmdbApiBase = tApi;
+            string tImg = JsonHelper.Str(d, "tmdbImageBase");
+            if (!string.IsNullOrEmpty(tImg)) cfg.TmdbImageBase = tImg;
+            cfg.PreferTmdbScraper = JsonHelper.Bool(d, "preferTmdbScraper", true);
+            cfg.ExternalPlayerPath = JsonHelper.Str(d, "externalPlayerPath");
+            cfg.AutoCloudSync = JsonHelper.Bool(d, "autoCloudSync", true);
+            cfg.LastCloudSyncAt = JsonHelper.Long(d, "lastCloudSyncAt");
 
             var settingsDict = JsonHelper.Dict(d, "settings");
             if (settingsDict != null && settingsDict.ContainsKey("autoMatch"))
@@ -300,6 +333,12 @@ namespace QuarkBoxNative
                 cfg.AutoMatch = JsonHelper.Bool(d, "autoMatch", true);
             if (settingsDict != null && settingsDict.ContainsKey("preferOriginalStream"))
                 cfg.PreferOriginalStream = JsonHelper.Bool(settingsDict, "preferOriginalStream", cfg.PreferOriginalStream);
+            if (settingsDict != null && string.IsNullOrEmpty(cfg.TmdbApiKey))
+                cfg.TmdbApiKey = JsonHelper.Str(settingsDict, "tmdbApiKey");
+            if (settingsDict != null && settingsDict.ContainsKey("preferTmdbScraper"))
+                cfg.PreferTmdbScraper = JsonHelper.Bool(settingsDict, "preferTmdbScraper", cfg.PreferTmdbScraper);
+            if (settingsDict != null && string.IsNullOrEmpty(cfg.ExternalPlayerPath))
+                cfg.ExternalPlayerPath = JsonHelper.Str(settingsDict, "externalPlayerPath");
 
             var u = JsonHelper.Dict(d, "user");
             if (u != null)
@@ -387,7 +426,14 @@ namespace QuarkBoxNative
                 { "autoMatch", Config.AutoMatch },
                 { "preferOriginalStream", Config.PreferOriginalStream },
                 { "lastScanAt", Config.LastScanAt },
-                { "settings", new Dictionary<string, object> { { "autoMatch", Config.AutoMatch }, { "preferOriginalStream", Config.PreferOriginalStream } } }
+                { "tmdbApiKey", Config.TmdbApiKey ?? "" },
+                { "tmdbApiBase", string.IsNullOrEmpty(Config.TmdbApiBase) ? "https://api.tmdb.org/3" : Config.TmdbApiBase },
+                { "tmdbImageBase", string.IsNullOrEmpty(Config.TmdbImageBase) ? "https://image.tmdb.org/t/p/w500" : Config.TmdbImageBase },
+                { "preferTmdbScraper", Config.PreferTmdbScraper },
+                { "externalPlayerPath", Config.ExternalPlayerPath ?? "" },
+                { "autoCloudSync", Config.AutoCloudSync },
+                { "lastCloudSyncAt", Config.LastCloudSyncAt },
+                { "settings", new Dictionary<string, object> { { "autoMatch", Config.AutoMatch }, { "preferOriginalStream", Config.PreferOriginalStream }, { "preferTmdbScraper", Config.PreferTmdbScraper } } }
             };
 
             if (Config.User != null)
@@ -455,8 +501,10 @@ namespace QuarkBoxNative
                 Provider = JsonHelper.Str(d, "provider", "quark"),
                 ManualLocked = JsonHelper.Bool(d, "manualLocked", false),
                 Kind = JsonHelper.Str(d, "kind", "movie"),
+                Category = JsonHelper.Str(d, "category"),
                 Title = JsonHelper.Str(d, "title"),
                 RawTitle = JsonHelper.Str(d, "rawTitle"),
+                AltTitle = JsonHelper.Str(d, "altTitle"),
                 Year = JsonHelper.NullableInt(d, "year"),
                 Season = JsonHelper.NullableInt(d, "season"),
                 DefaultFid = JsonHelper.Str(d, "defaultFid"),
@@ -512,6 +560,7 @@ namespace QuarkBoxNative
                     Fid = JsonHelper.Str(sd, "fid"),
                     PickCode = JsonHelper.Str(sd, "pickCode"),
                     Name = JsonHelper.Str(sd, "name"),
+                    Path = JsonHelper.Str(sd, "path"),
                     Ext = JsonHelper.Str(sd, "ext"),
                     IsDefault = JsonHelper.Bool(sd, "default")
                 });
@@ -540,7 +589,8 @@ namespace QuarkBoxNative
                     Durations = JsonHelper.StrList(md, "durations"),
                     EpisodesCount = JsonHelper.Int(md, "episodesCount"),
                     DetailLoaded = JsonHelper.Bool(md, "detailLoaded"),
-                    Source = JsonHelper.Str(md, "source")
+                    Source = JsonHelper.Str(md, "source"),
+                    CollectionName = JsonHelper.Str(md, "collectionName")
                 };
             }
             return item;
@@ -549,6 +599,8 @@ namespace QuarkBoxNative
         public void SaveLibrary()
         {
             var items = new List<Dictionary<string, object>>();
+            lock (LibraryLock)
+            {
             foreach (var it in Library)
             {
                 var files = new List<Dictionary<string, object>>();
@@ -587,6 +639,7 @@ namespace QuarkBoxNative
                         { "fid", s.Fid },
                         { "pickCode", s.PickCode ?? "" },
                         { "name", s.Name },
+                        { "path", s.Path ?? "" },
                         { "ext", s.Ext },
                         { "default", s.IsDefault }
                     });
@@ -615,7 +668,8 @@ namespace QuarkBoxNative
                         { "durations", it.Meta.Durations },
                         { "episodesCount", it.Meta.EpisodesCount },
                         { "detailLoaded", it.Meta.DetailLoaded },
-                        { "source", it.Meta.Source }
+                        { "source", it.Meta.Source },
+                        { "collectionName", it.Meta.CollectionName ?? "" }
                     };
                 }
 
@@ -626,8 +680,10 @@ namespace QuarkBoxNative
                     { "provider", string.IsNullOrEmpty(it.Provider) ? "quark" : it.Provider },
                     { "manualLocked", it.ManualLocked },
                     { "kind", it.Kind },
+                    { "category", it.Category ?? "" },
                     { "title", it.Title },
                     { "rawTitle", it.RawTitle ?? "" },
+                    { "altTitle", it.AltTitle ?? "" },
                     { "year", it.Year },
                     { "season", it.Season },
                     { "files", files },
@@ -642,6 +698,7 @@ namespace QuarkBoxNative
                     { "defaultSubtitle", it.DefaultSubtitle }
                 });
             }
+            }
 
             var payload = new Dictionary<string, object>
             {
@@ -650,6 +707,59 @@ namespace QuarkBoxNative
                 { "items", items }
             };
             WriteJsonAtomic(Path.Combine(DataDir, "library.json"), payload);
+        }
+
+        public bool RemoveMediaItem(string itemId)
+        {
+            if (string.IsNullOrEmpty(itemId)) return false;
+            int removed = 0;
+            lock (_lock)
+            {
+                for (int i = Library.Count - 1; i >= 0; i--)
+                {
+                    if (Library[i].Id == itemId)
+                    {
+                        Library.RemoveAt(i);
+                        removed++;
+                    }
+                }
+                if (removed > 0)
+                {
+                    Progress.Remove(itemId);
+                }
+            }
+            if (removed > 0)
+            {
+                SaveLibrary();
+                SaveProgressSnapshot();
+            }
+            return removed > 0;
+        }
+
+        public void SaveProgressSnapshot()
+        {
+            var ser = new Dictionary<string, object>();
+            foreach (var kv in Progress)
+            {
+                var filesObj = new Dictionary<string, object>();
+                foreach (var fkv in kv.Value.Files)
+                {
+                    filesObj[fkv.Key] = new Dictionary<string, object>
+                    {
+                        { "time", fkv.Value.Time },
+                        { "duration", fkv.Value.Duration },
+                        { "at", fkv.Value.At }
+                    };
+                }
+                ser[kv.Key] = new Dictionary<string, object>
+                {
+                    { "lastFid", kv.Value.LastFid },
+                    { "lastAt", kv.Value.LastAt },
+                    { "files", filesObj }
+                };
+            }
+            WriteJsonAtomic(Path.Combine(DataDir, "progress.json"),
+                new Dictionary<string, object> { { "version", 2 }, { "items", ser } });
         }
 
         private void LoadProgress()
@@ -691,6 +801,9 @@ namespace QuarkBoxNative
         {
             if (string.IsNullOrEmpty(itemId) || string.IsNullOrEmpty(fid)) return;
             long now = JsonHelper.NowMs();
+            var ser = new Dictionary<string, object>();
+            lock (LibraryLock)
+            {
             ItemProgress ip;
             if (!Progress.TryGetValue(itemId, out ip))
             {
@@ -701,7 +814,6 @@ namespace QuarkBoxNative
             ip.LastAt = now;
             ip.Files[fid] = new FileProgress { Time = time, Duration = duration, At = now };
 
-            var ser = new Dictionary<string, object>();
             foreach (var kv in Progress)
             {
                 var filesObj = new Dictionary<string, object>();
@@ -720,6 +832,7 @@ namespace QuarkBoxNative
                     { "lastAt", kv.Value.LastAt },
                     { "files", filesObj }
                 };
+            }
             }
             WriteJsonAtomic(Path.Combine(DataDir, "progress.json"),
                 new Dictionary<string, object> { { "version", 2 }, { "items", ser } });

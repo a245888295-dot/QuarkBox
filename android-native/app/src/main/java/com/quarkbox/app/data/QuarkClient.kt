@@ -1,6 +1,7 @@
 package com.quarkbox.app.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -11,8 +12,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import android.util.Base64
 
 class QuarkAuthException(message: String) : Exception(message)
 
@@ -25,8 +32,14 @@ class QuarkClient(private val store: AppStore) {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.12.1 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch"
         private const val PC_API = "https://drive-pc.quark.cn/1/clouddrive"
         private const val PAN_API = "https://pan.quark.cn"
+        const val SYNC_FOLDER_NAME = "QuarkBox同步"
+        const val SYNC_FILE_NAME = "library_sync_v1.json"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
+
+    @Volatile
+    var apiBaseOverride: String = ""
+    private fun effectivePcApi(): String = apiBaseOverride.trimEnd('/').ifBlank { PC_API }
 
     val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -240,7 +253,7 @@ class QuarkClient(private val store: AppStore) {
         val pageSize = 100
         while (page <= 200) {
             val json = requestJson(
-                "$PC_API/file/sort",
+                "${effectivePcApi()}/file/sort",
                 "GET",
                 mapOf(
                     "pdir_fid" to fid.ifBlank { "0" },
@@ -393,7 +406,7 @@ class QuarkClient(private val store: AppStore) {
             put("fids", JSONArray().apply { put(fid) })
         }
         // Quark rejects /file/download for large movies (code 23018: download file size limit) unless PC Client UA is used!
-        val json = requestJson("$PC_API/file/download", "POST", bodyJson = body, userAgent = PC_CLIENT_UA)
+        val json = requestJson("${effectivePcApi()}/file/download", "POST", bodyJson = body, userAgent = PC_CLIENT_UA)
         val arr = json.optJSONArray("data")
         val url = if (arr != null && arr.length() > 0) {
             arr.optJSONObject(0)?.optString("download_url").orEmpty()
@@ -430,6 +443,217 @@ class QuarkClient(private val store: AppStore) {
             if (!res.isSuccessful) throw Exception("字幕下载失败（HTTP ${res.code}）")
             val bytes = res.body?.bytes() ?: ByteArray(0)
             store.saveSubtitleUtf8(sub.fid, sub.name, bytes)
+        }
+    }
+
+    /* ==================== Cloud Sync Folder & File Transfer ==================== */
+
+    private fun hexDigest(algo: String, data: ByteArray): String {
+        val md = MessageDigest.getInstance(algo).digest(data)
+        return md.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun httpDateNow(): String {
+        val fmt = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US)
+        fmt.timeZone = TimeZone.getTimeZone("GMT")
+        return fmt.format(Date())
+    }
+
+    private fun buildOssTargetUrl(uploadUrl: String, bucket: String, objKey: String): String {
+        val u = uploadUrl.trim().trimEnd('/')
+        val key = objKey.trimStart('/')
+        if (u.startsWith("http://127.0.0.1", ignoreCase = true) || u.startsWith("http://localhost", ignoreCase = true)) {
+            return "$u/$key"
+        }
+        val host = u.removePrefix("https://").removePrefix("http://").trimStart('/')
+        return "https://$bucket.$host/$key"
+    }
+
+    suspend fun ensureSyncFolder(): String {
+        val rootEntries = listDir("0")
+        rootEntries.firstOrNull { it.isDir && it.name.equals(SYNC_FOLDER_NAME, ignoreCase = true) }?.let { return it.fid }
+
+        val mkBody = JSONObject().apply {
+            put("pdir_fid", "0")
+            put("file_name", SYNC_FOLDER_NAME)
+            put("dir_path", "")
+            put("dir_init_lock", false)
+        }
+        val mkJson = requestJson("${effectivePcApi()}/file", "POST", bodyJson = mkBody)
+        val created = mkJson.optJSONObject("data")?.optString("fid").orEmpty()
+        if (created.isNotBlank()) return created
+
+        delay(600L)
+        listDir("0").firstOrNull { it.isDir && it.name.equals(SYNC_FOLDER_NAME, ignoreCase = true) }?.let { return it.fid }
+        throw Exception("无法创建夸克云端同步目录")
+    }
+
+    suspend fun uploadSmallFile(
+        pdirFid: String,
+        fileName: String,
+        data: ByteArray,
+        contentType: String = "application/json"
+    ): String = withContext(Dispatchers.IO) {
+        val mime = contentType.ifBlank { "application/octet-stream" }
+        val md5Hex = hexDigest("MD5", data)
+        val sha1Hex = hexDigest("SHA-1", data)
+        val nowMs = System.currentTimeMillis()
+
+        val preBody = JSONObject().apply {
+            put("ccp_hash_update", true)
+            put("dir_name", "")
+            put("file_name", fileName)
+            put("format_type", mime)
+            put("l_created_at", nowMs)
+            put("l_updated_at", nowMs)
+            put("pdir_fid", pdirFid.ifBlank { "0" })
+            put("size", data.size)
+        }
+        val preJson = requestJson("${effectivePcApi()}/file/upload/pre", "POST", bodyJson = preBody)
+        val preData = preJson.optJSONObject("data") ?: throw Exception("预上传响应为空")
+        val taskId = preData.optString("task_id")
+        val fid = preData.optString("fid")
+        if (preData.optBoolean("finish", false)) return@withContext fid
+
+        val hashBody = JSONObject().apply {
+            put("md5", md5Hex)
+            put("sha1", sha1Hex)
+            put("task_id", taskId)
+        }
+        val hashJson = requestJson("${effectivePcApi()}/file/update/hash", "POST", bodyJson = hashBody)
+        val hashData = hashJson.optJSONObject("data")
+        if (hashData?.optBoolean("finish", false) == true) {
+            return@withContext hashData.optString("fid").ifBlank { fid }
+        }
+
+        val uploadId = preData.optString("upload_id")
+        val objKey = preData.optString("obj_key")
+        val cleanObjKey = objKey.trimStart('/')
+        val uploadUrl = preData.optString("upload_url")
+        val bucket = preData.optString("bucket")
+        val authInfo = preData.optString("auth_info")
+        val cbObj = preData.optJSONObject("callback")
+        val ossUrl = buildOssTargetUrl(uploadUrl, bucket, cleanObjKey)
+        val ossUa = "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit"
+
+        val putTime = httpDateNow()
+        val putMeta = "PUT\n\n$mime\n$putTime\nx-oss-date:$putTime\nx-oss-user-agent:$ossUa\n/$bucket/$cleanObjKey?partNumber=1&uploadId=$uploadId"
+        val putAuthJson = requestJson(
+            "${effectivePcApi()}/file/upload/auth",
+            "POST",
+            bodyJson = JSONObject().apply {
+                put("auth_info", authInfo)
+                put("auth_meta", putMeta)
+                put("task_id", taskId)
+            }
+        )
+        val putAuthKey = putAuthJson.optJSONObject("data")?.optString("auth_key").orEmpty()
+        val putReq = Request.Builder()
+            .url("$ossUrl?partNumber=1&uploadId=${URLEncoder.encode(uploadId, "UTF-8")}")
+            .header("Authorization", putAuthKey)
+            .header("Referer", "https://pan.quark.cn/")
+            .header("x-oss-date", putTime)
+            .header("x-oss-user-agent", ossUa)
+            .put(data.toRequestBody(mime.toMediaType()))
+            .build()
+        val etag = httpClient.newCall(putReq).execute().use { res ->
+            if (!res.isSuccessful) throw Exception("云端分片上传失败（HTTP ${res.code}）")
+            res.header("ETag").orEmpty()
+        }
+
+        val xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CompleteMultipartUpload>\n<Part>\n<PartNumber>1</PartNumber>\n<ETag>$etag</ETag>\n</Part>\n</CompleteMultipartUpload>"
+        val xmlBytes = xml.toByteArray(Charsets.UTF_8)
+        val contentMd5 = Base64.encodeToString(MessageDigest.getInstance("MD5").digest(xmlBytes), Base64.NO_WRAP)
+        val cbB64 = if (cbObj != null && cbObj.optString("callbackUrl").isNotBlank()) {
+            val cbJson = cbObj.toString().replace("\\/", "/")
+            Base64.encodeToString(cbJson.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        } else {
+            ""
+        }
+
+        val postTime = httpDateNow()
+        val postMeta = buildString {
+            append("POST\n$contentMd5\napplication/xml\n$postTime\n")
+            if (cbB64.isNotEmpty()) append("x-oss-callback:$cbB64\n")
+            append("x-oss-date:$postTime\nx-oss-user-agent:$ossUa\n/$bucket/$cleanObjKey?uploadId=$uploadId")
+        }
+        val postAuthJson = requestJson(
+            "${effectivePcApi()}/file/upload/auth",
+            "POST",
+            bodyJson = JSONObject().apply {
+                put("auth_info", authInfo)
+                put("auth_meta", postMeta)
+                put("task_id", taskId)
+            }
+        )
+        val postAuthKey = postAuthJson.optJSONObject("data")?.optString("auth_key").orEmpty()
+        val postReq = Request.Builder()
+            .url("$ossUrl?uploadId=${URLEncoder.encode(uploadId, "UTF-8")}")
+            .header("Authorization", postAuthKey)
+            .header("Content-MD5", contentMd5)
+            .header("Referer", "https://pan.quark.cn/")
+            .apply { if (cbB64.isNotEmpty()) header("x-oss-callback", cbB64) }
+            .header("x-oss-date", postTime)
+            .header("x-oss-user-agent", ossUa)
+            .post(xmlBytes.toRequestBody("application/xml".toMediaType()))
+            .build()
+        httpClient.newCall(postReq).execute().use { res ->
+            if (!res.isSuccessful) throw Exception("云端合并分片失败（HTTP ${res.code}）")
+        }
+
+        requestJson(
+            "${effectivePcApi()}/file/upload/finish",
+            "POST",
+            bodyJson = JSONObject().apply {
+                put("obj_key", objKey)
+                put("task_id", taskId)
+            }
+        )
+        fid
+    }
+
+    suspend fun deleteFiles(fids: List<String>) {
+        if (fids.isEmpty()) return
+        val body = JSONObject().apply {
+            put("action_type", 1)
+            put("exclude_fids", JSONArray())
+            put("filelist", JSONArray().apply { fids.forEach { put(it) } })
+        }
+        requestJson("${effectivePcApi()}/file/delete", "POST", bodyJson = body)
+    }
+
+    private fun isSyncSnapshotFileName(name: String): Boolean =
+        name.startsWith("library_sync_v1", ignoreCase = true) &&
+            name.endsWith(".json", ignoreCase = true)
+
+    suspend fun uploadSyncSnapshot(jsonText: String): String {
+        val folderFid = ensureSyncFolder()
+        val existing = listDir(folderFid)
+        val oldFids = existing.filter { !it.isDir && isSyncSnapshotFileName(it.name) && it.fid.isNotBlank() }.map { it.fid }
+        val fileName = "library_sync_v1_${System.currentTimeMillis()}.json"
+        val newFid = uploadSmallFile(folderFid, fileName, jsonText.toByteArray(Charsets.UTF_8), "application/json")
+        val toDelete = oldFids.filter { it != newFid }
+        if (toDelete.isNotEmpty()) runCatching { deleteFiles(toDelete) }
+        return newFid
+    }
+
+    suspend fun downloadSyncSnapshot(): String? = withContext(Dispatchers.IO) {
+        val folder = listDir("0").firstOrNull { it.isDir && it.name.equals(SYNC_FOLDER_NAME, ignoreCase = true) } ?: return@withContext null
+        val newest = listDir(folder.fid)
+            .filter { !it.isDir && isSyncSnapshotFileName(it.name) && it.fid.isNotBlank() }
+            .maxWithOrNull(compareBy<QuarkFileEntry> { it.updatedAt }.thenBy { it.name.lowercase() })
+            ?: return@withContext null
+        val dlUrl = getDownloadUrl(newest.fid, force = true)
+        val req = Request.Builder()
+            .url(dlUrl)
+            .header("User-Agent", PC_CLIENT_UA)
+            .header("Referer", "https://pan.quark.cn/")
+            .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) throw Exception("下载云端同步文件失败（HTTP ${res.code}）")
+            res.body?.bytes()?.toString(Charsets.UTF_8)
         }
     }
 

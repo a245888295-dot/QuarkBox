@@ -6,8 +6,9 @@ const mz = require('./mac-zip.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const MACOS_DIR = path.join(ROOT, 'macos');
+const APPLE_CORE_DIR = path.join(ROOT, 'apple-core');
 const RELEASE_DIR = path.join(ROOT, 'release');
-const OUT_ZIP = path.join(RELEASE_DIR, 'QuarkBox-2.0.0-mac-arm64-native-src.zip');
+const OUT_ZIP = path.join(RELEASE_DIR, 'QuarkBox-2.1.0-mac-arm64-native-src.zip');
 
 // 1. Copy icon.icns into macos/Resources/
 const srcIcon = path.join(ROOT, 'assets', 'icon.icns');
@@ -17,14 +18,14 @@ if (fs.existsSync(srcIcon)) {
   fs.copyFileSync(srcIcon, dstIcon);
 }
 
-// 2. Ensure Unix LF line endings on all text/script/code files in macos/
-const TEXT_EXTS = new Set(['.swift', '.c', '.h', '.sh', '.command', '.plist', '.md', '.yml', '.yaml']);
+// 2. Ensure Unix LF line endings on all text/script/code files in macos/ & apple-core/
+const TEXT_EXTS = new Set(['.swift', '.c', '.h', '.sh', '.command', '.plist', '.md', '.yml', '.yaml', '.json']);
 const EXEC_EXTS = new Set(['.sh', '.command']);
 
 function collectEntries(dir, prefix, entries) {
   const items = fs.readdirSync(dir, { withFileTypes: true });
   for (const item of items) {
-    if (item.name === '.build' || item.name === 'dist' || item.name === '.DS_Store') continue;
+    if (item.name === '.build' || item.name === 'dist' || item.name === 'build' || item.name === '.DS_Store') continue;
     const full = path.join(dir, item.name);
     const rel = prefix ? `${prefix}/${item.name}` : item.name;
     if (item.isDirectory()) {
@@ -46,6 +47,10 @@ function collectEntries(dir, prefix, entries) {
 
 const entries = [mz.dirEntry('QuarkBox-macOS/')];
 collectEntries(MACOS_DIR, 'QuarkBox-macOS', entries);
+if (fs.existsSync(APPLE_CORE_DIR)) {
+  entries.push(mz.dirEntry('apple-core/'));
+  collectEntries(APPLE_CORE_DIR, 'apple-core', entries);
+}
 
 fs.mkdirSync(RELEASE_DIR, { recursive: true });
 mz.writeZip(OUT_ZIP, entries);

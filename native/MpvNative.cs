@@ -131,6 +131,9 @@ namespace QuarkBoxNative
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyWindow(IntPtr hwnd);
 
+        [DllImport("imm32.dll")]
+        private static extern IntPtr ImmAssociateContext(IntPtr hWnd, IntPtr hIMC);
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr GetModuleHandle(string lpModuleName);
 
@@ -162,6 +165,7 @@ namespace QuarkBoxNative
                 0, 0, Math.Max(1, (int)ActualWidth), Math.Max(1, (int)ActualHeight),
                 hwndParent.Handle, IntPtr.Zero, GetModuleHandle(null), IntPtr.Zero);
 
+            try { ImmAssociateContext(_hwnd, IntPtr.Zero); } catch { }
             InitMpv();
             return new HandleRef(this, _hwnd);
         }
@@ -228,9 +232,13 @@ namespace QuarkBoxNative
             SetOpt("user-agent", QuarkClient.WEB_UA);
             SetOpt("referrer", "https://pan.quark.cn/");
             SetOpt("cache", "yes");
-            SetOpt("demuxer-max-bytes", "128MiB");
-            SetOpt("demuxer-max-back-bytes", "32MiB");
-            SetOpt("network-timeout", "30");
+            SetOpt("demuxer-max-bytes", "512MiB");
+            SetOpt("demuxer-max-back-bytes", "64MiB");
+            SetOpt("demuxer-readahead-secs", "240");
+            SetOpt("cache-secs", "240");
+            SetOpt("cache-pause-wait", "3");
+            SetOpt("network-timeout", "45");
+            SetOpt("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5");
             SetOpt("tls-verify", "no");
 
             // Native libass + PGS embedded & external Chinese subtitle rendering
@@ -243,14 +251,18 @@ namespace QuarkBoxNative
             SetOpt("sub-font", "Microsoft YaHei UI");
             SetOpt("sub-font-size", "46");
             SetOpt("sub-bold", "yes");
-            SetOpt("sub-border-size", "2.4");
+            SetOpt("sub-back-color", "#00000000");
+            SetOpt("sub-border-style", "outline-and-shadow");
+            SetOpt("sub-border-size", "2.0");
             SetOpt("sub-border-color", "#CC000000");
-            SetOpt("sub-shadow-offset", "1.4");
-            SetOpt("sub-shadow-color", "#88000000");
+            SetOpt("sub-shadow-offset", "1.0");
+            SetOpt("sub-shadow-color", "#80000000");
             SetOpt("sub-margin-y", "48");
             SetOpt("sub-codepage", "gb18030");
             SetOpt("slang", "zh,chi,chs,cht,sc,tc,zho,cmn,en,eng");
             SetOpt("alang", "zh,chi,cmn,en,eng");
+            SetOpt("audio-channels", _store != null ? _store.GetPrefStr("audioChannels", "auto-safe") : "auto-safe");
+            SetOpt("reset-on-next-file", "aid");
 
             int err = MpvApi.mpv_initialize(_mpv);
             if (err < 0)
@@ -286,6 +298,7 @@ namespace QuarkBoxNative
         public void LoadMedia(string url, double startSeconds = 0)
         {
             if (!IsReady || string.IsNullOrEmpty(url)) return;
+            ResetAudioTrack();
             if (startSeconds > 2)
             {
                 string opt = "start=" + startSeconds.ToString("0.00", CultureInfo.InvariantCulture);
@@ -310,9 +323,37 @@ namespace QuarkBoxNative
             MpvApi.Command(_mpv, false, "stop");
         }
 
+        public bool CaptureRawVideoFrame(string outputPath)
+        {
+            if (!IsReady || string.IsNullOrEmpty(outputPath)) return false;
+            try
+            {
+                string dir = Path.GetDirectoryName(outputPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                if (File.Exists(outputPath)) File.Delete(outputPath);
+                int rc = MpvApi.Command(_mpv, false, "screenshot-to-file", outputPath, "video");
+                return rc >= 0 && File.Exists(outputPath);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public void RemoveExternalSubtitles()
+        {
+            if (!IsReady) return;
+            var exts = GetTracks().FindAll(delegate(MpvTrackInfo t) { return t.Type == "sub" && t.External; });
+            foreach (var t in exts)
+            {
+                MpvApi.Command(_mpv, false, "sub-remove", t.Id.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+
         public void AddSubtitle(string localFilePath, bool select = true)
         {
             if (!IsReady || string.IsNullOrEmpty(localFilePath) || !File.Exists(localFilePath)) return;
+            MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("secondary-sid"), MpvApi.Utf8Z("no"));
             // Avoid stacking duplicate external subtitle tracks if already attached to current stream
             var existing = GetTracks().Find(delegate(MpvTrackInfo t)
             {
@@ -329,12 +370,17 @@ namespace QuarkBoxNative
                 return;
             }
             MpvApi.Command(_mpv, false, "sub-add", localFilePath, select ? "select" : "auto");
-            if (select) SetSubVisible(true);
+            if (select)
+            {
+                MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("secondary-sid"), MpvApi.Utf8Z("no"));
+                SetSubVisible(true);
+            }
         }
 
         public void SetSubTrack(int id)
         {
             if (!IsReady) return;
+            MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("secondary-sid"), MpvApi.Utf8Z("no"));
             if (id <= 0)
             {
                 MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("sid"), MpvApi.Utf8Z("no"));
@@ -359,6 +405,18 @@ namespace QuarkBoxNative
             MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("aid"), MpvApi.Utf8Z(id.ToString(CultureInfo.InvariantCulture)));
         }
 
+        public void ResetAudioTrack()
+        {
+            if (!IsReady) return;
+            MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("aid"), MpvApi.Utf8Z("auto"));
+        }
+
+        public void SetAudioChannels(string channels)
+        {
+            if (!IsReady || string.IsNullOrEmpty(channels)) return;
+            MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("audio-channels"), MpvApi.Utf8Z(channels));
+        }
+
         public void SetSubScale(double scale)
         {
             if (!IsReady) return;
@@ -370,6 +428,52 @@ namespace QuarkBoxNative
         {
             if (!IsReady) return;
             MpvApi.mpv_set_property(_mpv, MpvApi.Utf8Z("sub-delay"), MpvApi.MPV_FORMAT_DOUBLE, ref delaySec);
+        }
+
+        internal static double ClampSubPos(double pos)
+        {
+            return double.IsNaN(pos) ? 100.0 : Math.Max(5.0, Math.Min(100.0, pos));
+        }
+
+        public void SetSubPos(double pos)
+        {
+            if (!IsReady) return;
+            double clamped = ClampSubPos(pos);
+            MpvApi.mpv_set_property(_mpv, MpvApi.Utf8Z("sub-pos"), MpvApi.MPV_FORMAT_DOUBLE, ref clamped);
+        }
+
+        internal static string NormalizeSubAlignX(string align)
+        {
+            string value = (align ?? "").Trim();
+            if (string.Equals(value, "left", StringComparison.OrdinalIgnoreCase)) return "left";
+            if (string.Equals(value, "right", StringComparison.OrdinalIgnoreCase)) return "right";
+            return "center";
+        }
+
+        public void SetSubAlignX(string align)
+        {
+            if (!IsReady) return;
+            MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z("sub-align-x"), MpvApi.Utf8Z(NormalizeSubAlignX(align)));
+        }
+
+        public void SetSubMarginX(int px)
+        {
+            if (!IsReady) return;
+            long clamped = Math.Max(0, Math.Min(300, px));
+            MpvApi.mpv_set_property(_mpv, MpvApi.Utf8Z("sub-margin-x"), MpvApi.MPV_FORMAT_INT64, ref clamped);
+        }
+
+        public void SetSubAssOverride(string mode)
+        {
+            if (!IsReady) return;
+            string val = string.Equals(mode, "force", StringComparison.OrdinalIgnoreCase) ? "force" : "no";
+            SetPropStr("sub-ass-override", val);
+        }
+
+        private void SetPropStr(string name, string val)
+        {
+            if (!IsReady) return;
+            MpvApi.mpv_set_property_string(_mpv, MpvApi.Utf8Z(name), MpvApi.Utf8Z(val ?? ""));
         }
 
         public void SetPaused(bool paused)

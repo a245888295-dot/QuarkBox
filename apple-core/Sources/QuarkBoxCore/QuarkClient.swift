@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public enum QuarkError: LocalizedError {
     case authExpired(String)
@@ -31,6 +32,14 @@ public final class QuarkClient {
     public static let pcClientUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.12.1 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch"
     private static let pcAPI = "https://drive-pc.quark.cn/1/clouddrive"
     private static let panAPI = "https://pan.quark.cn"
+    public static let syncFolderName = "QuarkBox同步"
+    public static let syncFileName = "library_sync_v1.json"
+
+    public var apiBaseOverride: String = ""
+    private var effectivePcAPI: String {
+        let trimmed = apiBaseOverride.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        return trimmed.isEmpty ? Self.pcAPI : trimmed
+    }
 
     private let store: AppStore
     private let session: URLSession
@@ -264,7 +273,7 @@ public final class QuarkClient {
         while page <= 200 {
             try Task.checkCancellation()
             let json = try await requestJson(
-                urlString: "\(Self.pcAPI)/file/sort",
+                urlString: "\(effectivePcAPI)/file/sort",
                 query: [
                     "pdir_fid": fid.isEmpty ? "0" : fid,
                     "_page": "\(page)",
@@ -398,7 +407,7 @@ public final class QuarkClient {
 
         // Quark rejects /file/download for large movies (code 23018: download file size limit) unless PC Client UA is used!
         let json = try await requestJson(
-            urlString: "\(Self.pcAPI)/file/download",
+            urlString: "\(effectivePcAPI)/file/download",
             method: "POST",
             bodyObj: ["fids": [fid]],
             userAgentOverride: Self.pcClientUA
@@ -428,6 +437,255 @@ public final class QuarkClient {
             throw QuarkError.apiError("字幕下载失败（HTTP \(http.statusCode)）")
         }
         return store.saveSubtitleUtf8(fid: sub.fid, fileName: sub.name, rawData: data)
+    }
+
+    /* ==================== Cloud Sync Folder & File Transfer ==================== */
+
+    private static func hexMd5(_ data: Data) -> String {
+        Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func hexSha1(_ data: Data) -> String {
+        Insecure.SHA1.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func base64Md5(_ data: Data) -> String {
+        Data(Insecure.MD5.hash(data: data)).base64EncodedString()
+    }
+
+    private static func httpDateNow() -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(abbreviation: "GMT")
+        fmt.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return fmt.string(from: Date())
+    }
+
+    private static func buildOssTargetUrl(uploadUrl: String, bucket: String, objKey: String) -> String {
+        let u = uploadUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let key = objKey.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if u.lowercased().hasPrefix("http://127.0.0.1") || u.lowercased().hasPrefix("http://localhost") {
+            return "\(u)/\(key)"
+        }
+        var host = u
+        if host.lowercased().hasPrefix("https://") { host = String(host.dropFirst(8)) }
+        else if host.lowercased().hasPrefix("http://") { host = String(host.dropFirst(7)) }
+        host = host.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return "https://\(bucket).\(host)/\(key)"
+    }
+
+    public func ensureSyncFolder() async throws -> String {
+        let rootEntries = try await listDir(fid: "0")
+        if let hit = rootEntries.first(where: { $0.isDir && $0.name.caseInsensitiveCompare(Self.syncFolderName) == .orderedSame }) {
+            return hit.fid
+        }
+
+        let body: [String: Any] = [
+            "pdir_fid": "0",
+            "file_name": Self.syncFolderName,
+            "dir_path": "",
+            "dir_init_lock": false
+        ]
+        let mkJson = try await requestJson(urlString: "\(effectivePcAPI)/file", method: "POST", bodyObj: body)
+        let created = JsonHelper.str(JsonHelper.dict(mkJson, "data"), "fid")
+        if !created.isEmpty { return created }
+
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        let retryEntries = try await listDir(fid: "0")
+        if let hit = retryEntries.first(where: { $0.isDir && $0.name.caseInsensitiveCompare(Self.syncFolderName) == .orderedSame }) {
+            return hit.fid
+        }
+        throw QuarkError.apiError("无法创建夸克云端同步目录")
+    }
+
+    public func uploadSmallFile(pdirFid: String, fileName: String, data: Data, contentType: String = "application/json") async throws -> String {
+        let mime = contentType.isEmpty ? "application/octet-stream" : contentType
+        let md5Hex = Self.hexMd5(data)
+        let sha1Hex = Self.hexSha1(data)
+        let nowMs = JsonHelper.nowMs()
+
+        let preBody: [String: Any] = [
+            "ccp_hash_update": true,
+            "dir_name": "",
+            "file_name": fileName,
+            "format_type": mime,
+            "l_created_at": nowMs,
+            "l_updated_at": nowMs,
+            "pdir_fid": pdirFid.isEmpty ? "0" : pdirFid,
+            "size": data.count
+        ]
+        let preJson = try await requestJson(urlString: "\(effectivePcAPI)/file/upload/pre", method: "POST", bodyObj: preBody)
+        guard let preData = JsonHelper.dict(preJson, "data") else {
+            throw QuarkError.apiError("预上传响应为空")
+        }
+        let taskId = JsonHelper.str(preData, "task_id")
+        let fid = JsonHelper.str(preData, "fid")
+        if JsonHelper.boolVal(preData, "finish", false) { return fid }
+
+        let hashJson = try await requestJson(
+            urlString: "\(effectivePcAPI)/file/update/hash",
+            method: "POST",
+            bodyObj: ["md5": md5Hex, "sha1": sha1Hex, "task_id": taskId]
+        )
+        if let hashData = JsonHelper.dict(hashJson, "data"), JsonHelper.boolVal(hashData, "finish", false) {
+            let hf = JsonHelper.str(hashData, "fid")
+            return hf.isEmpty ? fid : hf
+        }
+
+        let uploadId = JsonHelper.str(preData, "upload_id")
+        let objKey = JsonHelper.str(preData, "obj_key")
+        let cleanObjKey = String(objKey.drop(while: { $0 == "/" }))
+        let uploadUrl = JsonHelper.str(preData, "upload_url")
+        let bucket = JsonHelper.str(preData, "bucket")
+        let authInfo = JsonHelper.str(preData, "auth_info")
+        let cbDict = JsonHelper.dict(preData, "callback")
+        let ossUrl = Self.buildOssTargetUrl(uploadUrl: uploadUrl, bucket: bucket, objKey: cleanObjKey)
+        let ossUa = "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit"
+
+        let putTime = Self.httpDateNow()
+        let putMeta = "PUT\n\n\(mime)\n\(putTime)\nx-oss-date:\(putTime)\nx-oss-user-agent:\(ossUa)\n/\(bucket)/\(cleanObjKey)?partNumber=1&uploadId=\(uploadId)"
+        let putAuthJson = try await requestJson(
+            urlString: "\(effectivePcAPI)/file/upload/auth",
+            method: "POST",
+            bodyObj: ["auth_info": authInfo, "auth_meta": putMeta, "task_id": taskId]
+        )
+        let putAuthKey = JsonHelper.str(JsonHelper.dict(putAuthJson, "data"), "auth_key")
+        let escUpId = uploadId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? uploadId
+        guard let putDest = URL(string: "\(ossUrl)?partNumber=1&uploadId=\(escUpId)") else {
+            throw QuarkError.network("OSS 上传地址无效")
+        }
+        var putReq = URLRequest(url: putDest)
+        putReq.httpMethod = "PUT"
+        putReq.setValue(putAuthKey, forHTTPHeaderField: "Authorization")
+        putReq.setValue(mime, forHTTPHeaderField: "Content-Type")
+        putReq.setValue("https://pan.quark.cn/", forHTTPHeaderField: "Referer")
+        putReq.setValue(putTime, forHTTPHeaderField: "x-oss-date")
+        putReq.setValue(ossUa, forHTTPHeaderField: "x-oss-user-agent")
+        putReq.httpBody = data
+
+        let (_, putResp) = try await session.data(for: putReq)
+        guard let putHttp = putResp as? HTTPURLResponse, putHttp.statusCode < 400 else {
+            throw QuarkError.apiError("云端分片上传失败")
+        }
+        var etag = ""
+        for (k, v) in putHttp.allHeaderFields {
+            if String(describing: k).lowercased() == "etag" {
+                etag = String(describing: v)
+                break
+            }
+        }
+
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CompleteMultipartUpload>\n<Part>\n<PartNumber>1</PartNumber>\n<ETag>\(etag)</ETag>\n</Part>\n</CompleteMultipartUpload>"
+        let xmlData = Data(xml.utf8)
+        let contentMd5 = Self.base64Md5(xmlData)
+        var cbB64 = ""
+        if let cb = cbDict, !JsonHelper.str(cb, "callbackUrl").isEmpty {
+            let opts: JSONSerialization.WritingOptions = [.withoutEscapingSlashes]
+            let cbData = (try? JSONSerialization.data(withJSONObject: cb, options: opts)) ?? Data("{}".utf8)
+            cbB64 = cbData.base64EncodedString()
+        }
+
+        let postTime = Self.httpDateNow()
+        var postMeta = "POST\n\(contentMd5)\napplication/xml\n\(postTime)\n"
+        if !cbB64.isEmpty { postMeta += "x-oss-callback:\(cbB64)\n" }
+        postMeta += "x-oss-date:\(postTime)\nx-oss-user-agent:\(ossUa)\n/\(bucket)/\(cleanObjKey)?uploadId=\(uploadId)"
+        let postAuthJson = try await requestJson(
+            urlString: "\(effectivePcAPI)/file/upload/auth",
+            method: "POST",
+            bodyObj: ["auth_info": authInfo, "auth_meta": postMeta, "task_id": taskId]
+        )
+        let postAuthKey = JsonHelper.str(JsonHelper.dict(postAuthJson, "data"), "auth_key")
+        guard let postDest = URL(string: "\(ossUrl)?uploadId=\(escUpId)") else {
+            throw QuarkError.network("OSS 合并地址无效")
+        }
+        var postReq = URLRequest(url: postDest)
+        postReq.httpMethod = "POST"
+        postReq.setValue(postAuthKey, forHTTPHeaderField: "Authorization")
+        postReq.setValue(contentMd5, forHTTPHeaderField: "Content-MD5")
+        postReq.setValue("application/xml", forHTTPHeaderField: "Content-Type")
+        postReq.setValue("https://pan.quark.cn/", forHTTPHeaderField: "Referer")
+        if !cbB64.isEmpty { postReq.setValue(cbB64, forHTTPHeaderField: "x-oss-callback") }
+        postReq.setValue(postTime, forHTTPHeaderField: "x-oss-date")
+        postReq.setValue(ossUa, forHTTPHeaderField: "x-oss-user-agent")
+        postReq.httpBody = xmlData
+
+        let (_, postResp) = try await session.data(for: postReq)
+        guard let postHttp = postResp as? HTTPURLResponse, postHttp.statusCode < 400 else {
+            throw QuarkError.apiError("云端合并分片失败")
+        }
+
+        _ = try await requestJson(
+            urlString: "\(effectivePcAPI)/file/upload/finish",
+            method: "POST",
+            bodyObj: ["obj_key": objKey, "task_id": taskId]
+        )
+        return fid
+    }
+
+    public func deleteFiles(fids: [String]) async throws {
+        guard !fids.isEmpty else { return }
+        _ = try await requestJson(
+            urlString: "\(effectivePcAPI)/file/delete",
+            method: "POST",
+            bodyObj: [
+                "action_type": 1,
+                "exclude_fids": [] as [String],
+                "filelist": fids
+            ]
+        )
+    }
+
+    private static func isSyncSnapshotFileName(_ name: String) -> Bool {
+        let low = name.lowercased()
+        return low.hasPrefix("library_sync_v1") && low.hasSuffix(".json")
+    }
+
+    @discardableResult
+    public func uploadSyncSnapshot(_ jsonText: String) async throws -> String {
+        let folderFid = try await ensureSyncFolder()
+        let existing = try await listDir(fid: folderFid)
+        let oldFids = existing
+            .filter { !$0.isDir && Self.isSyncSnapshotFileName($0.name) && !$0.fid.isEmpty }
+            .map { $0.fid }
+        let fileName = "library_sync_v1_\(JsonHelper.nowMs()).json"
+        let newFid = try await uploadSmallFile(
+            pdirFid: folderFid,
+            fileName: fileName,
+            data: Data(jsonText.utf8),
+            contentType: "application/json"
+        )
+        let toDelete = oldFids.filter { $0 != newFid }
+        if !toDelete.isEmpty {
+            try? await deleteFiles(fids: toDelete)
+        }
+        return newFid
+    }
+
+    public func downloadSyncSnapshot() async throws -> String? {
+        let rootEntries = try await listDir(fid: "0")
+        guard let folder = rootEntries.first(where: { $0.isDir && $0.name.caseInsensitiveCompare(Self.syncFolderName) == .orderedSame }) else {
+            return nil
+        }
+        let files = try await listDir(fid: folder.fid)
+        let newest = files
+            .filter { !$0.isDir && Self.isSyncSnapshotFileName($0.name) && !$0.fid.isEmpty }
+            .max(by: { a, b in
+                if a.updatedAt != b.updatedAt { return a.updatedAt < b.updatedAt }
+                return a.name.lowercased() < b.name.lowercased()
+            })
+        guard let target = newest else { return nil }
+
+        let dlStr = try await getDownloadUrl(fid: target.fid, force: true)
+        guard let dlUrl = URL(string: dlStr) else { return nil }
+        var req = URLRequest(url: dlUrl)
+        req.setValue(Self.pcClientUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://pan.quark.cn/", forHTTPHeaderField: "Referer")
+        if !cookie.isEmpty { req.setValue(cookie, forHTTPHeaderField: "Cookie") }
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw QuarkError.apiError("下载云端同步文件失败（HTTP \(http.statusCode)）")
+        }
+        return String(data: data, encoding: .utf8)
     }
 
     /* ==================== QR Code Login ==================== */

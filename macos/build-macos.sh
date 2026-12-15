@@ -8,10 +8,18 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
 APP_NAME="QuarkBox"
-VERSION="2.0.0"
+RAW_VERSION="${QUARKBOX_VERSION:-}"
+if [[ -z "$RAW_VERSION" ]] && [[ -x "/usr/libexec/PlistBuddy" ]]; then
+  RAW_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$SCRIPT_DIR/Resources/Info.plist" 2>/dev/null || true)"
+fi
+VERSION="${RAW_VERSION#v}"
+VERSION="${VERSION#V}"
+if [[ -z "$VERSION" ]]; then
+  VERSION="2.1.0"
+fi
 DIST_DIR="$SCRIPT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
-DMG_PATH="$DIST_DIR/${APP_NAME}-${VERSION}-mac-arm64.dmg"
+DMG_PATH="$DIST_DIR/${APP_NAME}-macOS-arm64-Native-v${VERSION}.dmg"
 
 echo "============================================================"
 echo "  QuarkBox ${VERSION} · macOS Apple Silicon (M1+) 原生编译打包"
@@ -101,9 +109,17 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" \
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 chmod 755 "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp "$SCRIPT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+if [[ -x "/usr/libexec/PlistBuddy" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || true
+fi
 if [[ -f "$SCRIPT_DIR/Resources/icon.icns" ]]; then
   cp "$SCRIPT_DIR/Resources/icon.icns" "$APP_BUNDLE/Contents/Resources/icon.icns"
 fi
+for b in "$BIN_DIR"/*.bundle; do
+  if [[ -d "$b" ]]; then
+    cp -R "$b" "$APP_BUNDLE/Contents/Resources/"
+  fi
+done
 
 # Recursive self-contained dylib bundler + install_name_tool rewriter
 python3 - "$LIBMPV_SRC" "$APP_BUNDLE/Contents/Frameworks" <<'PYEOF'

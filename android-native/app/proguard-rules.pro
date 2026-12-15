@@ -1,9 +1,11 @@
 # Keep QuarkBox data & UI classes intact
 -keep class com.quarkbox.app.** { *; }
 
-# Media3 / ExoPlayer
+# Media3 / ExoPlayer + Jellyfin FFmpeg Audio Extension
 -keep class androidx.media3.** { *; }
 -dontwarn androidx.media3.**
+-keep class org.jellyfin.media3.** { *; }
+-dontwarn org.jellyfin.media3.**
 
 # OkHttp
 -dontwarn okhttp3.**

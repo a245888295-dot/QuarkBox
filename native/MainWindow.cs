@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
@@ -10,6 +11,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using Microsoft.Win32;
 
 namespace QuarkBoxNative
 {
@@ -61,12 +63,19 @@ namespace QuarkBoxNative
         private readonly TextBlock _toastText;
         private readonly DispatcherTimer _toastTimer;
 
-        private string _route = "home"; // home | movies | tv | search | detail | settings
+        private string _route = "home"; // home | movies | tv | search | detail | collection | settings
         private string _searchQuery = "";
         private string _detailItemId = "";
+        private MovieCollection _activeCollection;
+        private string _collectionPrevRoute = "movies";
         private string _prevRoute = "home";
         private bool _authed;
         private bool _checkingUpdate;
+        private UpdateInfo _availableUpdate;
+        private DateTime _lastAutoUpdateCheckUtc = DateTime.MinValue;
+        private string _autoPromptedVersion = "";
+        private readonly Button _updateBadgeBtn;
+        private readonly DispatcherTimer _updateTimer;
 
         // Smooth inertial vertical scroll for main page
         private double _scrollTargetY;
@@ -233,18 +242,24 @@ namespace QuarkBoxNative
             _searchBox.TextChanged += delegate { placeholder.Visibility = string.IsNullOrEmpty(_searchBox.Text) ? Visibility.Visible : Visibility.Collapsed; };
             _searchBox.GotFocus += delegate { searchBorder.BorderBrush = CinemaTheme.AccentBorderBrush; };
             _searchBox.LostFocus += delegate { searchBorder.BorderBrush = CinemaTheme.LineBrush; };
-            _searchBox.KeyDown += delegate(object s, KeyEventArgs e)
+            _searchBox.PreviewKeyDown += delegate(object s, KeyEventArgs e)
             {
-                if (e.Key == Key.Enter)
+                Key k = (e.Key == Key.ImeProcessed) ? e.ImeProcessedKey : e.Key;
+                if (k == Key.Enter)
                 {
+                    e.Handled = true;
                     string q = _searchBox.Text.Trim();
+                    Keyboard.ClearFocus();
+                    FocusManager.SetFocusedElement(this, null);
                     if (q.Length > 0) { _searchQuery = q; Navigate("search"); }
                     else if (_route == "search") Navigate("home");
                 }
-                else if (e.Key == Key.Escape)
+                else if (k == Key.Escape)
                 {
+                    e.Handled = true;
                     _searchBox.Text = "";
                     Keyboard.ClearFocus();
+                    FocusManager.SetFocusedElement(this, null);
                     if (_route == "search") Navigate("home");
                 }
             };
@@ -255,6 +270,22 @@ namespace QuarkBoxNative
             sg.Children.Add(sInputWrap);
             searchBorder.Child = sg;
             rightBar.Children.Add(searchBorder);
+
+            _updateBadgeBtn = CinemaTheme.CreateIvoryButton("发现新版本", "refresh", 34, 12.5);
+            _updateBadgeBtn.Margin = new Thickness(0, 0, 10, 0);
+            _updateBadgeBtn.Visibility = Visibility.Collapsed;
+            _updateBadgeBtn.Click += delegate
+            {
+                if (_availableUpdate != null && _availableUpdate.HasUpdate)
+                {
+                    ApplyDetectedUpdate(_availableUpdate, true);
+                }
+                else
+                {
+                    DoCheckUpdateAsync();
+                }
+            };
+            rightBar.Children.Add(_updateBadgeBtn);
 
             _syncBtn = CinemaTheme.CreateGlassButton("同步", "refresh", 36, 13);
             _syncBtn.Margin = new Thickness(0, 0, 10, 0);
@@ -306,6 +337,23 @@ namespace QuarkBoxNative
             {
                 if (_avatarMenu.Visibility == Visibility.Visible && !_avatarMenu.IsMouseOver && !_avatarBtn.IsMouseOver)
                     ToggleAvatarMenu(false);
+
+                var focusedTb = Keyboard.FocusedElement as TextBox;
+                if (focusedTb != null)
+                {
+                    bool inside = false;
+                    DependencyObject cur = e.OriginalSource as DependencyObject;
+                    while (cur != null)
+                    {
+                        if (cur == focusedTb) { inside = true; break; }
+                        cur = VisualTreeHelper.GetParent(cur);
+                    }
+                    if (!inside)
+                    {
+                        Keyboard.ClearFocus();
+                        FocusManager.SetFocusedElement(this, null);
+                    }
+                }
             };
 
             // Floating Scan Status Card
@@ -398,8 +446,13 @@ namespace QuarkBoxNative
             LocationChanged += delegate { SyncOverlay(); };
             SizeChanged += delegate { SyncOverlay(); };
             StateChanged += OnWindowStateChanged;
+            Activated += delegate { CheckUpdateSilentlyAsync(false); };
             Closing += OnWindowClosing;
             Loaded += OnWindowLoaded;
+
+            _updateTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
+            _updateTimer.Tick += delegate { CheckUpdateSilentlyAsync(true); };
+            _updateTimer.Start();
         }
 
         private async void OnWindowLoaded(object sender, RoutedEventArgs e)
@@ -439,11 +492,24 @@ namespace QuarkBoxNative
                 }
                 UpdateAvatarDisplay();
                 if (_route == "settings") RenderCurrentView();
+                if (_quark.HasCookie() && _store.Config.AutoCloudSync)
+                {
+                    var cloudPull = await LibrarySyncService.PullFromQuarkCloudAsync(_store, _quark);
+                    if (cloudPull.Item1)
+                    {
+                        BuildNavBar();
+                        RenderCurrentView(false);
+                        ShowToast("已自动同步夸克云端片库（同步 " + cloudPull.Item2 + " 部影视 / " + cloudPull.Item3 + " 条进度）");
+                    }
+                }
             }
             else
             {
                 ShowLoginScreen("");
             }
+
+            await Task.Delay(2500);
+            await CheckUpdateSilentlyAsync(true);
         }
 
         private void ShowLoginScreen(string err)
@@ -456,11 +522,21 @@ namespace QuarkBoxNative
             _loginView = new LoginView(
                 _quark,
                 err,
-                delegate
+                async delegate
                 {
                     _authed = true;
                     ShowAppShell();
                     ShowToast("登录成功，欢迎进入私人影院");
+                    if (_store.Config.AutoCloudSync && _quark.HasCookie())
+                    {
+                        var pull = await LibrarySyncService.PullFromQuarkCloudAsync(_store, _quark);
+                        if (pull.Item1)
+                        {
+                            BuildNavBar();
+                            RenderCurrentView(false);
+                            ShowToast("已从夸克账号恢复 " + pull.Item2 + " 部影视与 " + pull.Item3 + " 条进度");
+                        }
+                    }
                     if (_store.Library.Count == 0) TriggerScanSmart();
                 },
                 async delegate(string provider)
@@ -493,6 +569,16 @@ namespace QuarkBoxNative
                             _authed = true;
                             ShowAppShell();
                             ShowToast("夸克登录成功");
+                            if (_store.Config.AutoCloudSync)
+                            {
+                                var pull = await LibrarySyncService.PullFromQuarkCloudAsync(_store, _quark);
+                                if (pull.Item1)
+                                {
+                                    BuildNavBar();
+                                    RenderCurrentView(false);
+                                    ShowToast("已从夸克账号恢复 " + pull.Item2 + " 部影视与 " + pull.Item3 + " 条进度");
+                                }
+                            }
                             if (_store.Library.Count == 0) TriggerScanSmart();
                         }
                         catch (Exception ex)
@@ -599,7 +685,15 @@ namespace QuarkBoxNative
 
             menuStack.Children.Add(MakeMenuItem("settings", "片库与账号设置", false, delegate { _avatarMenu.Visibility = Visibility.Collapsed; Navigate("settings"); }));
             menuStack.Children.Add(MakeMenuItem("scan", "立即同步网盘", false, delegate { _avatarMenu.Visibility = Visibility.Collapsed; TriggerScanSmart(); }));
-            menuStack.Children.Add(MakeMenuItem("refresh", "检查更新 (v" + UpdateService.CurrentVersion + ")", false, delegate { _avatarMenu.Visibility = Visibility.Collapsed; DoCheckUpdateAsync(); }));
+            string updateLabel = (_availableUpdate != null && _availableUpdate.HasUpdate)
+                ? ("发现新版本 v" + _availableUpdate.LatestVersion + "（立即更新）")
+                : ("检查更新 (v" + UpdateService.CurrentVersion + ")");
+            menuStack.Children.Add(MakeMenuItem("refresh", updateLabel, false, delegate
+            {
+                _avatarMenu.Visibility = Visibility.Collapsed;
+                if (_availableUpdate != null && _availableUpdate.HasUpdate) ApplyDetectedUpdate(_availableUpdate, true);
+                else DoCheckUpdateAsync();
+            }));
             menuStack.Children.Add(new Border { Height = 1, Background = CinemaTheme.LineBrush, Margin = new Thickness(4, 6, 4, 6) });
             menuStack.Children.Add(MakeMenuItem("logout", "退出登录", true, delegate { _avatarMenu.Visibility = Visibility.Collapsed; DoLogout(); }));
             _avatarMenu.Child = menuStack;
@@ -687,6 +781,18 @@ namespace QuarkBoxNative
             ResetPageScroll();
         }
 
+        private void OpenCollection(MovieCollection col)
+        {
+            if (col == null) return;
+            _collectionPrevRoute = (_route == "detail" || _route == "collection") ? _collectionPrevRoute : _route;
+            _activeCollection = col;
+            _prevRoute = _route;
+            _route = "collection";
+            BuildNavBar();
+            RenderCurrentView(true);
+            ResetPageScroll();
+        }
+
         private void OpenDetail(MediaItem item)
         {
             if (item == null) return;
@@ -740,7 +846,8 @@ namespace QuarkBoxNative
             {
                 _pageHost.Content = MainViews.BuildHomeView(
                     _store, _meta, _scanner.IsRunning,
-                    OpenDetail, OpenPlayer, Navigate, PickFolderAndScan, ScanEntireDrive);
+                    OpenDetail, OpenPlayer, Navigate, PickFolderAndScan, ScanEntireDrive, OpenCollection,
+                    DoRematch, DoDeleteItem);
             }
             else if (_route == "movies" || _route == "tv" || _route == "search")
             {
@@ -750,15 +857,28 @@ namespace QuarkBoxNative
                     _store, _meta, _scanner.IsRunning,
                     OpenDetail, OpenPlayer,
                     delegate { _searchBox.Text = ""; _searchQuery = ""; Navigate("home"); },
-                    PickFolderAndScan, ScanEntireDrive);
+                    PickFolderAndScan, ScanEntireDrive, OpenCollection,
+                    DoRematch, DoDeleteItem);
+            }
+            else if (_route == "collection")
+            {
+                _pageHost.Content = MainViews.BuildCollectionView(
+                    _activeCollection, _store, _meta,
+                    delegate { Navigate(string.IsNullOrEmpty(_collectionPrevRoute) ? "movies" : _collectionPrevRoute); },
+                    OpenDetail, OpenPlayer, DoRematch, DoDeleteItem);
             }
             else if (_route == "detail")
             {
-                var item = _store.Library.Find(delegate(MediaItem x) { return x.Id == _detailItemId; });
+                MediaItem item;
+                lock (_store.LibraryLock)
+                {
+                    item = _store.Library.Find(delegate(MediaItem x) { return x.Id == _detailItemId; });
+                }
                 _pageHost.Content = MainViews.BuildDetailView(
                     item, _store, _meta,
                     delegate { Navigate(string.IsNullOrEmpty(_prevRoute) || _prevRoute == "detail" ? "home" : _prevRoute); },
-                    OpenPlayer, DoRematch, DoRefreshItemMeta);
+                    OpenPlayer, DoRematch, DoRefreshItemMeta,
+                    DoPlayExternal, DoDeleteItem, DoInspectFile);
             }
             else if (_route == "settings")
             {
@@ -767,12 +887,80 @@ namespace QuarkBoxNative
                     DoRefreshAccount, DoLogout, AddScanRoot, RemoveScanRoot, ToggleAutoMatch,
                     TriggerScanSmart, ScanEntireDrive, delegate { _scanner.Cancel(); },
                     DoEnrichMissing, DoClearLibrary, delegate { DoCheckUpdateAsync(); },
-                    DoConnect115, DoDisconnect115, AddScanRoot115, TogglePreferOriginalStream, DoConnectQuark);
+                    DoConnect115, DoDisconnect115, AddScanRoot115, TogglePreferOriginalStream, DoConnectQuark,
+                    _availableUpdate,
+                    DoSaveTmdbConfig, DoTestTmdbConnectionAsync, DoSaveExternalPlayerPath, DoPickExternalPlayerPath,
+                    DoShowLanSync, DoExportSyncJson, DoImportSyncJson, ToggleAutoCloudSync, DoCloudSyncNow);
             }
             if (animate) AnimatePageEntrance(_route == "detail");
         }
 
         /* ==================== ACTIONS ==================== */
+
+        private void ApplyDetectedUpdate(UpdateInfo info, bool userInitiated)
+        {
+            if (info == null) return;
+            if (info.HasUpdate)
+            {
+                _availableUpdate = info;
+                if (_updateBadgeBtn != null)
+                {
+                    var sp = _updateBadgeBtn.Content as StackPanel;
+                    if (sp != null)
+                    {
+                        foreach (var child in sp.Children)
+                        {
+                            var tb = child as TextBlock;
+                            if (tb != null) { tb.Text = "新版本 v" + info.LatestVersion; break; }
+                        }
+                    }
+                    _updateBadgeBtn.Visibility = Visibility.Visible;
+                }
+                if (_authed) UpdateAvatarDisplay();
+                if (_route == "settings") RenderCurrentView();
+
+                if (userInitiated || (!_playerOpen && !string.Equals(_autoPromptedVersion, info.LatestVersion, StringComparison.OrdinalIgnoreCase)))
+                {
+                    _autoPromptedVersion = info.LatestVersion;
+                    bool restartForUpdate = Dialogs.ShowUpdateDialog(this, info, _store);
+                    if (restartForUpdate)
+                    {
+                        try { _scanner.Cancel(); } catch { }
+                        Application.Current.Shutdown();
+                    }
+                }
+            }
+            else
+            {
+                _availableUpdate = null;
+                if (_updateBadgeBtn != null) _updateBadgeBtn.Visibility = Visibility.Collapsed;
+                if (_authed) UpdateAvatarDisplay();
+                if (_route == "settings") RenderCurrentView();
+                if (userInitiated) ShowToast("当前已是最新版本 (v" + UpdateService.CurrentVersion + ")");
+            }
+        }
+
+        private async Task CheckUpdateSilentlyAsync(bool force)
+        {
+            if (_checkingUpdate) return;
+            if (!force && (DateTime.UtcNow - _lastAutoUpdateCheckUtc).TotalHours < 6.0) return;
+            _checkingUpdate = true;
+            try
+            {
+                var info = await UpdateService.CheckForUpdateAsync();
+                _lastAutoUpdateCheckUtc = DateTime.UtcNow;
+                _store.Log("AutoCheckUpdate (" + info.Source + "): cur=" + info.CurrentVersion + ", latest=" + info.LatestVersion + ", hasUpdate=" + info.HasUpdate);
+                ApplyDetectedUpdate(info, false);
+            }
+            catch (Exception ex)
+            {
+                _store.Log("AutoCheckUpdate silent error: " + ex.Message);
+            }
+            finally
+            {
+                _checkingUpdate = false;
+            }
+        }
 
         private async void DoCheckUpdateAsync()
         {
@@ -782,19 +970,9 @@ namespace QuarkBoxNative
             try
             {
                 var info = await UpdateService.CheckForUpdateAsync();
-                if (info.HasUpdate)
-                {
-                    bool restartForUpdate = Dialogs.ShowUpdateDialog(this, info, _store);
-                    if (restartForUpdate)
-                    {
-                        try { _scanner.Cancel(); } catch { }
-                        Application.Current.Shutdown();
-                    }
-                }
-                else
-                {
-                    ShowToast("当前已是最新版本 (v" + UpdateService.CurrentVersion + ")");
-                }
+                _lastAutoUpdateCheckUtc = DateTime.UtcNow;
+                _store.Log("ManualCheckUpdate (" + info.Source + "): cur=" + info.CurrentVersion + ", latest=" + info.LatestVersion + ", hasUpdate=" + info.HasUpdate);
+                ApplyDetectedUpdate(info, true);
             }
             catch (Exception ex)
             {
@@ -819,9 +997,7 @@ namespace QuarkBoxNative
             string prov = (!_quark.HasCookie() && _net115.HasCookie()) ? "115" : "quark";
             var root = Dialogs.ShowFolderPicker(this, _quark, _net115, prov);
             if (root == null) return;
-            _store.Config.ScanRoots = new List<ScanRoot> { root };
-            _store.SaveConfig();
-            _scanner.StartScanAsync(_store.Config.ScanRoots);
+            _scanner.StartAppendScanAsync(new List<ScanRoot> { root });
         }
 
         private void AddScanRoot()
@@ -918,6 +1094,16 @@ namespace QuarkBoxNative
                 UpdateAvatarDisplay();
                 RenderCurrentView();
                 ShowToast("夸克网盘已连接");
+                if (_store.Config.AutoCloudSync)
+                {
+                    var pull = await LibrarySyncService.PullFromQuarkCloudAsync(_store, _quark);
+                    if (pull.Item1)
+                    {
+                        BuildNavBar();
+                        RenderCurrentView(false);
+                        ShowToast("已从夸克账号恢复 " + pull.Item2 + " 部影视与 " + pull.Item3 + " 条进度");
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -971,6 +1157,25 @@ namespace QuarkBoxNative
             }
         }
 
+        private string ApplyCustomCoverFile(MediaItem item, string srcPath)
+        {
+            if (string.IsNullOrEmpty(srcPath) || !File.Exists(srcPath)) return "";
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(srcPath);
+                if (bytes.Length < 500 || !MetadataService.IsValidImageHeader(bytes)) return "";
+                Directory.CreateDirectory(_store.CoverDir);
+                string fileName = "custom_" + AppStore.Sha1Short(item.Id, 12) + ".jpg";
+                string dest = System.IO.Path.Combine(_store.CoverDir, fileName);
+                File.WriteAllBytes(dest, bytes);
+                return "/covers/" + fileName;
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
         private async void DoRematch(MediaItem item)
         {
             var res = Dialogs.ShowManualEditDialog(this, item, _store, _meta);
@@ -980,31 +1185,198 @@ namespace QuarkBoxNative
                 item.Title = res.Title;
                 if (res.Year.HasValue) item.Year = res.Year;
                 if (!string.IsNullOrEmpty(res.Kind)) item.Kind = res.Kind;
-                if (item.Meta != null) item.Meta.Title = res.Title;
+                if (!string.IsNullOrEmpty(res.Category)) item.Category = res.Category;
+                if (item.Meta == null && !string.IsNullOrEmpty(res.Intro))
+                    item.Meta = new MediaMeta { DoubanId = "custom_" + AppStore.Sha1Short(item.Id, 10), Title = res.Title, IsTv = item.Kind == "tv", Source = "manual" };
+                if (item.Meta != null)
+                {
+                    item.Meta.Title = res.Title;
+                    if (!string.IsNullOrEmpty(res.Intro)) item.Meta.Intro = res.Intro;
+                }
+                string customRel = ApplyCustomCoverFile(item, res.CustomCoverPath);
+                if (!string.IsNullOrEmpty(customRel))
+                {
+                    item.Cover = customRel;
+                    if (item.Meta != null) item.Meta.Cover = customRel;
+                }
                 item.ManualLocked = true;
                 item.UpdatedAt = JsonHelper.NowMs();
-                _store.SaveLibrary();
+                lock (_store.LibraryLock) { _store.SaveLibrary(); }
                 BuildNavBar();
                 RenderCurrentView();
-                ShowToast("已保存本地片名并锁定（不改网盘原文件）");
+                ShowToast("已保存本地设置并锁定（不改网盘原文件）");
+                var unusedPush1 = LibrarySyncService.PushToQuarkCloudAsync(_store, _quark, false);
             }
             else if (res.Action == "apply_meta" && res.PickedMeta != null)
             {
                 ShowToast("正在更新海报与详情并锁定…");
                 if (!string.IsNullOrEmpty(res.Kind)) item.Kind = res.Kind;
+                if (!string.IsNullOrEmpty(res.Category)) item.Category = res.Category;
                 await _meta.ApplySearchResultAsync(item, res.PickedMeta);
                 if (res.Year.HasValue) item.Year = res.Year;
+                if (!string.IsNullOrEmpty(res.Intro) && item.Meta != null) item.Meta.Intro = res.Intro;
+                string customRel = ApplyCustomCoverFile(item, res.CustomCoverPath);
+                if (!string.IsNullOrEmpty(customRel))
+                {
+                    item.Cover = customRel;
+                    if (item.Meta != null) item.Meta.Cover = customRel;
+                }
                 item.ManualLocked = true;
-                _store.SaveLibrary();
+                item.UpdatedAt = JsonHelper.NowMs();
+                lock (_store.LibraryLock) { _store.SaveLibrary(); }
                 BuildNavBar();
                 RenderCurrentView();
                 ShowToast("已绑定海报并锁定，下次同步不会被覆盖");
+                var unusedPush2 = LibrarySyncService.PushToQuarkCloudAsync(_store, _quark, false);
             }
             else if (res.Action == "unlock")
             {
                 item.ManualLocked = false;
-                _store.SaveLibrary();
+                lock (_store.LibraryLock) { _store.SaveLibrary(); }
                 DoRefreshItemMeta(item);
+            }
+        }
+
+        private void DoDeleteItem(MediaItem item)
+        {
+            if (item == null) return;
+            if (!Dialogs.ShowConfirm(this, "从本地片库移除？", "将从本机片库移除《" + item.DisplayTitle + "》及播放记录，绝不会删除网盘原文件。", "确认移除", true))
+                return;
+            lock (_store.LibraryLock) { _store.RemoveMediaItem(item.Id); }
+            BuildNavBar();
+            if (_route == "detail" && _detailItemId == item.Id)
+            {
+                string back = string.IsNullOrEmpty(_prevRoute) || _prevRoute == "detail" ? "home" : _prevRoute;
+                Navigate(back);
+            }
+            else
+            {
+                RenderCurrentView();
+            }
+            ShowToast("已从本地片库移除");
+        }
+
+        private void DoInspectFile(MediaItem item, MediaFile file)
+        {
+            Dialogs.ShowFileInfoDialog(
+                this, item, file,
+                delegate { OpenPlayer(item, file.Fid); },
+                delegate { DoPlayExternal(item, file.Fid); });
+        }
+
+        private async void DoPlayExternal(MediaItem item, string fid)
+        {
+            if (item == null || item.Files.Count == 0) return;
+            var file = (!string.IsNullOrEmpty(fid) ? item.Files.Find(delegate(MediaFile f) { return f.Fid == fid; }) : null) ?? item.Files[0];
+            ShowToast("正在解析原画加速链并启动外部播放器…");
+            var res = await ExternalPlayerService.LaunchExternalAsync(_store, _quark, _net115, item, file);
+            ShowToast(res.Item2, !res.Item1);
+        }
+
+        private void DoSaveTmdbConfig(bool prefer, string apiKey, string apiBase, string imgBase)
+        {
+            _store.Config.PreferTmdbScraper = prefer;
+            _store.Config.TmdbApiKey = apiKey ?? "";
+            _store.Config.TmdbApiBase = string.IsNullOrEmpty(apiBase) ? "https://api.tmdb.org/3" : apiBase;
+            _store.Config.TmdbImageBase = string.IsNullOrEmpty(imgBase) ? "https://image.tmdb.org/t/p/w500" : imgBase;
+            _store.SaveConfig();
+            ShowToast("已保存 TMDB CN 优化配置");
+        }
+
+        private async void DoTestTmdbConnectionAsync(string apiKey, string apiBase, Action<bool, string> callback)
+        {
+            var res = await _meta.TestTmdbConnectionAsync(apiKey, apiBase);
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (callback != null) callback(res.Item1, res.Item2);
+            }));
+        }
+
+        private void DoSaveExternalPlayerPath(string exePath)
+        {
+            _store.Config.ExternalPlayerPath = exePath ?? "";
+            _store.SaveConfig();
+            RenderCurrentView();
+            ShowToast(string.IsNullOrEmpty(exePath) ? "已恢复自动检测 PotPlayer / VLC / mpv" : ("已设置外部播放器：" + System.IO.Path.GetFileName(exePath)));
+        }
+
+        private void DoPickExternalPlayerPath()
+        {
+            var ofd = new OpenFileDialog
+            {
+                Title = "选择外部播放器可执行文件 (PotPlayer / VLC / mpv)",
+                Filter = "播放器程序 (*.exe)|*.exe"
+            };
+            if (ofd.ShowDialog(this) == true && File.Exists(ofd.FileName))
+                DoSaveExternalPlayerPath(ofd.FileName);
+        }
+
+        private void ToggleAutoCloudSync(bool enabled)
+        {
+            _store.Config.AutoCloudSync = enabled;
+            _store.SaveConfig();
+            ShowToast(enabled ? "已开启夸克账号多端自动互通" : "已关闭账号云端自动互通");
+        }
+
+        private async void DoCloudSyncNow()
+        {
+            if (!_quark.HasCookie())
+            {
+                ShowToast("请先登录夸克网盘账号", true);
+                return;
+            }
+            ShowToast("正在双向同步夸克云端片库与进度…");
+            var pull = await LibrarySyncService.PullFromQuarkCloudAsync(_store, _quark);
+            bool pushed = await LibrarySyncService.PushToQuarkCloudAsync(_store, _quark, false, true);
+            BuildNavBar();
+            RenderCurrentView(false);
+            if (pushed)
+                ShowToast("云端同步完成：合并 " + pull.Item2 + " 部影视 / " + pull.Item3 + " 条进度并已更新云端快照");
+            else
+                ShowToast("云端同步完成（合并 " + pull.Item2 + " 部影视）", !pull.Item1);
+        }
+
+        private void DoShowLanSync()
+        {
+            Dialogs.ShowLanSyncDialog(this, _store);
+        }
+
+        private void DoExportSyncJson()
+        {
+            var sfd = new SaveFileDialog
+            {
+                Title = "导出跨端片库 JSON（不含任何 Cookie/Key）",
+                Filter = "JSON 文件 (*.json)|*.json",
+                FileName = "quarkbox-library-sync.json"
+            };
+            if (sfd.ShowDialog(this) == true)
+            {
+                try
+                {
+                    LibrarySyncService.ExportToFile(_store, sfd.FileName);
+                    ShowToast("已导出片库 JSON：" + System.IO.Path.GetFileName(sfd.FileName));
+                }
+                catch (Exception ex) { ShowToast("导出失败：" + ex.Message, true); }
+            }
+        }
+
+        private void DoImportSyncJson()
+        {
+            var ofd = new OpenFileDialog
+            {
+                Title = "导入跨端片库 JSON",
+                Filter = "JSON 文件 (*.json)|*.json"
+            };
+            if (ofd.ShowDialog(this) == true)
+            {
+                try
+                {
+                    var res = LibrarySyncService.ImportFromFile(_store, ofd.FileName);
+                    BuildNavBar();
+                    RenderCurrentView();
+                    ShowToast("导入完成：合并 " + res.Item1 + " 部影视，" + res.Item2 + " 条进度");
+                }
+                catch (Exception ex) { ShowToast("导入失败：" + ex.Message, true); }
             }
         }
 
@@ -1017,6 +1389,7 @@ namespace QuarkBoxNative
                 _store.SaveLibrary();
                 RenderCurrentView();
                 ShowToast("已更新海报与评分");
+                var unusedPush3 = LibrarySyncService.PushToQuarkCloudAsync(_store, _quark, false);
             }
             else
             {
@@ -1036,8 +1409,11 @@ namespace QuarkBoxNative
         {
             if (!Dialogs.ShowConfirm(this, "清空当前片库？", "只会清除本机索引，不会删除夸克网盘里的任何视频文件。", "确认清空", true))
                 return;
-            _store.Library.Clear();
-            _store.SaveLibrary();
+            lock (_store.LibraryLock)
+            {
+                _store.Library.Clear();
+                _store.SaveLibrary();
+            }
             BuildNavBar();
             Navigate("home");
             ShowToast("片库已清空");
@@ -1063,7 +1439,11 @@ namespace QuarkBoxNative
                 else
                 {
                     _scanToast.Visibility = Visibility.Collapsed;
-                    if (st.Phase == "done") ShowToast(st.Message);
+                    if (st.Phase == "done")
+                    {
+                        ShowToast(st.Message);
+                        var unusedPush4 = LibrarySyncService.PushToQuarkCloudAsync(_store, _quark, false);
+                    }
                     else if (st.Phase == "error") ShowToast(st.Message, true);
                     RefreshCurrentView();
                 }
@@ -1083,7 +1463,8 @@ namespace QuarkBoxNative
             {
                 _playerOverlay = new PlayerOverlayWindow(
                     this, _store, _quark, _mpvHost,
-                    ClosePlayer, ToggleFullscreen, delegate { return _isFullscreen; }, _net115);
+                    ClosePlayer, ToggleFullscreen, delegate { return _isFullscreen; }, _net115,
+                    delegate(MediaItem it, MediaFile f) { DoPlayExternal(it, f != null ? f.Fid : null); });
             }
         }
 
@@ -1095,7 +1476,14 @@ namespace QuarkBoxNative
                 return;
             }
             var file = (!string.IsNullOrEmpty(fid) ? item.Files.Find(delegate(MediaFile f) { return f.Fid == fid; }) : null) ?? item.Files[0];
+            if (MediaParser.IsBlurayIso(file.Name))
+            {
+                DoPlayExternal(item, file.Fid);
+                return;
+            }
 
+            Keyboard.ClearFocus();
+            FocusManager.SetFocusedElement(this, null);
             EnsurePlayerInitialized();
             _playerOpen = true;
             _appLayer.Visibility = Visibility.Collapsed;
@@ -1127,6 +1515,7 @@ namespace QuarkBoxNative
             _appLayer.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = _easeOut });
             Activate();
             RenderCurrentView(false); // Refresh continue watching & episode progress bars!
+            var unusedProgPush = LibrarySyncService.PushToQuarkCloudAsync(_store, _quark, true);
         }
 
         private void SyncOverlay()
@@ -1206,6 +1595,7 @@ namespace QuarkBoxNative
         {
             try
             {
+                if (_updateTimer != null) _updateTimer.Stop();
                 if (_loginView != null) _loginView.StopTimers();
                 if (_playerOverlay != null)
                 {

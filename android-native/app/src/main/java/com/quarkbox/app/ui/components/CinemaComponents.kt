@@ -13,11 +13,13 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -62,7 +64,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -70,23 +74,29 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import coil.compose.SubcomposeAsyncImage
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import com.quarkbox.app.data.AppStore
 import com.quarkbox.app.data.MediaItem
+import com.quarkbox.app.data.MovieCollection
 import com.quarkbox.app.data.ScanProgressState
 import com.quarkbox.app.data.WatchProgress
 import com.quarkbox.app.data.formatDurationMs
@@ -101,7 +111,8 @@ fun PosterArtwork(
     item: MediaItem,
     store: AppStore,
     modifier: Modifier = Modifier,
-    contentScale: ContentScale = ContentScale.Crop
+    contentScale: ContentScale = ContentScale.Crop,
+    compact: Boolean = false
 ) {
     val model = remember(item.coverLocal, item.coverRemote, item.meta?.coverLocal, item.meta?.coverUrl) {
         store.resolveCoverModel(item)
@@ -112,11 +123,11 @@ fun PosterArtwork(
             contentDescription = item.title,
             contentScale = contentScale,
             modifier = modifier,
-            loading = { FallbackPosterArt(title = item.title, year = item.year, modifier = Modifier.fillMaxSize()) },
-            error = { FallbackPosterArt(title = item.title, year = item.year, modifier = Modifier.fillMaxSize()) }
+            loading = { FallbackPosterArt(title = item.title, year = item.year, modifier = Modifier.fillMaxSize(), compact = compact) },
+            error = { FallbackPosterArt(title = item.title, year = item.year, modifier = Modifier.fillMaxSize(), compact = compact) }
         )
     } else {
-        FallbackPosterArt(title = item.title, year = item.year, modifier = modifier)
+        FallbackPosterArt(title = item.title, year = item.year, modifier = modifier, compact = compact)
     }
 }
 
@@ -124,7 +135,8 @@ fun PosterArtwork(
 fun FallbackPosterArt(
     title: String,
     year: Int?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
 ) {
     val palette = remember(title) {
         val h = abs(title.hashCode())
@@ -141,42 +153,197 @@ fun FallbackPosterArt(
         modifier = modifier.background(Brush.verticalGradient(listOf(palette.first, palette.second))),
         contentAlignment = Alignment.Center
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(12.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Movie,
-                contentDescription = null,
-                tint = ObsidianColors.Amber.copy(alpha = 0.55f),
-                modifier = Modifier.size(30.dp)
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = title,
-                color = ObsidianColors.TextPrimary.copy(alpha = 0.85f),
-                style = MaterialTheme.typography.labelLarge,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis
-            )
-            if (year != null) {
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = year.toString(),
-                    color = ObsidianColors.TextMuted,
-                    style = MaterialTheme.typography.labelSmall
+        if (!compact) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Movie,
+                    contentDescription = null,
+                    tint = ObsidianColors.Amber.copy(alpha = 0.55f),
+                    modifier = Modifier.size(30.dp)
                 )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = title,
+                    color = ObsidianColors.TextPrimary.copy(alpha = 0.85f),
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (year != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = year.toString(),
+                        color = ObsidianColors.TextMuted,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
+fun CollectionPosterCard(
+    collection: MovieCollection,
+    store: AppStore,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val hovered by interaction.collectIsHoveredAsState()
+    val focused by interaction.collectIsFocusedAsState()
+    val active = hovered || focused
+
+    val cardScale by animateFloatAsState(
+        targetValue = when {
+            pressed -> 0.955f
+            active -> 1.045f
+            else -> 1f
+        },
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "colScale"
+    )
+    val liftPx by animateFloatAsState(
+        targetValue = if (active && !pressed) -10f else 0f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "colLift"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            focused -> TvFocusRingColor
+            active -> ObsidianColors.AmberBright
+            else -> ObsidianColors.Amber.copy(alpha = 0.55f)
+        },
+        animationSpec = tween(220),
+        label = "colBorder"
+    )
+
+    Column(
+        modifier = modifier
+            .zIndex(if (active) 2f else 0f)
+            .graphicsLayer {
+                scaleX = cardScale
+                scaleY = cardScale
+                translationY = liftPx
+            }
+            .hoverable(interactionSource = interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+    ) {
+        // Stacked box-set deck visual cue above the poster
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.84f)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+                    .background(ObsidianColors.Amber.copy(alpha = 0.25f))
+            )
+            Spacer(Modifier.height(2.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.92f)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+                    .background(ObsidianColors.Amber.copy(alpha = 0.45f))
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(2f / 3f)
+                .shadow(
+                    elevation = if (active) 14.dp else 4.dp,
+                    shape = RoundedCornerShape(12.dp),
+                    ambientColor = ObsidianColors.Amber.copy(alpha = 0.45f),
+                    spotColor = ObsidianColors.Amber.copy(alpha = 0.55f)
+                )
+                .clip(RoundedCornerShape(12.dp))
+                .background(ObsidianColors.Card)
+                .border(if (focused) 3.dp else if (active) 2.dp else 1.2.dp, borderColor, RoundedCornerShape(12.dp))
+        ) {
+            val cover = collection.coverItem
+            if (cover != null) {
+                PosterArtwork(item = cover, store = store, modifier = Modifier.fillMaxSize())
+            } else {
+                FallbackPosterArt(title = collection.title, year = null, modifier = Modifier.fillMaxSize())
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(64.dp)
+                    .align(Alignment.BottomCenter)
+                    .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC08090C))))
+            )
+
+            // Top-left Amber Collection Badge
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(ObsidianColors.Amber)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = "合集 · ${collection.items.size}部",
+                    color = ObsidianColors.OnAmber,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+
+            if (collection.bestRating > 0.1) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(Color(0xCC090B10))
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = String.format("%.1f", collection.bestRating),
+                        color = ObsidianColors.AmberBright,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(7.dp))
+        Text(
+            text = collection.title,
+            color = if (active) ObsidianColors.AmberBright else ObsidianColors.TextPrimary,
+            style = MaterialTheme.typography.titleMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = collection.yearSpan,
+            color = ObsidianColors.Amber,
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 fun PosterCard(
     item: MediaItem,
     store: AppStore,
     progress: WatchProgress?,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -221,12 +388,20 @@ fun PosterCard(
         label = "sheenSweep"
     )
     val borderColor by animateColorAsState(
-        targetValue = if (active) ObsidianColors.Amber.copy(alpha = 0.92f) else ObsidianColors.Border.copy(alpha = 0.65f),
+        targetValue = when {
+            focused -> TvFocusRingColor
+            active -> ObsidianColors.Amber.copy(alpha = 0.92f)
+            else -> ObsidianColors.Border.copy(alpha = 0.65f)
+        },
         animationSpec = tween(220),
         label = "cardBorder"
     )
     val borderWidth by animateDpAsState(
-        targetValue = if (active) 1.6.dp else 1.dp,
+        targetValue = when {
+            focused -> 3.dp
+            active -> 1.8.dp
+            else -> 1.dp
+        },
         animationSpec = tween(200),
         label = "cardBorderW"
     )
@@ -236,21 +411,26 @@ fun PosterCard(
         label = "cardShadow"
     )
     val titleColor by animateColorAsState(
-        targetValue = if (active) ObsidianColors.AmberBright else ObsidianColors.TextPrimary,
+        targetValue = if (focused) TvFocusRingColor else if (active) ObsidianColors.AmberBright else ObsidianColors.TextPrimary,
         animationSpec = tween(200),
         label = "titleTint"
     )
 
     Column(
         modifier = modifier
+            .zIndex(if (active) 2f else 0f)
             .graphicsLayer {
                 scaleX = cardScale
                 scaleY = cardScale
                 translationY = liftPx
             }
             .hoverable(interactionSource = interaction)
-            .focusable(interactionSource = interaction)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
     ) {
         Box(
             modifier = Modifier
@@ -312,8 +492,11 @@ fun PosterCard(
                     )
             )
 
-            // Center Play FAB reveal on hover / focus (mouse, trackpad, keyboard, remote)
-            if (playReveal > 0.02f) {
+            // Center Play FAB reveal on hover / focus (only when real cover art is present so fallback title text stays legible)
+            val hasCover = remember(item.coverLocal, item.coverRemote, item.meta?.coverLocal, item.meta?.coverUrl) {
+                store.resolveCoverModel(item) != null
+            }
+            if (hasCover && playReveal > 0.02f) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -492,7 +675,9 @@ fun ContinueWatchingCard(
     store: AppStore,
     onPlay: () -> Unit,
     onOpenDetail: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    primaryFocusRequester: FocusRequester? = null,
+    downFocusRequester: FocusRequester? = null
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -520,7 +705,11 @@ fun ContinueWatchingCard(
         label = "cwPlayScale"
     )
     val borderColor by animateColorAsState(
-        targetValue = if (active) ObsidianColors.Amber.copy(alpha = 0.85f) else ObsidianColors.Border,
+        targetValue = when {
+            focused -> TvFocusRingColor
+            active -> ObsidianColors.Amber.copy(alpha = 0.85f)
+            else -> ObsidianColors.Border
+        },
         animationSpec = tween(200),
         label = "cwBorder"
     )
@@ -530,8 +719,11 @@ fun ContinueWatchingCard(
         interactionSource = interaction,
         shape = RoundedCornerShape(14.dp),
         color = ObsidianColors.SurfaceElevated,
-        border = BorderStroke(if (active) 1.4.dp else 1.dp, borderColor),
+        border = BorderStroke(if (focused) 3.dp else if (active) 1.4.dp else 1.dp, borderColor),
         modifier = modifier
+            .zIndex(if (active) 2f else 0f)
+            .optionalFocusRequester(primaryFocusRequester)
+            .let { m -> if (downFocusRequester != null) m.focusProperties { down = downFocusRequester } else m }
             .graphicsLayer {
                 scaleX = cardScale
                 scaleY = cardScale
@@ -554,6 +746,7 @@ fun ContinueWatchingCard(
                 PosterArtwork(
                     item = item,
                     store = store,
+                    compact = true,
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
@@ -618,7 +811,10 @@ fun ContinueWatchingCard(
                     }
                     IconButton(
                         onClick = onOpenDetail,
-                        modifier = Modifier.size(26.dp)
+                        modifier = Modifier
+                            .size(26.dp)
+                            .let { m -> if (downFocusRequester != null) m.focusProperties { down = downFocusRequester } else m }
+                            .tvFocusHighlight(CircleShape)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Info,
@@ -672,16 +868,18 @@ fun HeroCarousel(
     adaptive: AdaptiveLayout,
     onPlay: (MediaItem) -> Unit,
     onDetail: (MediaItem) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    primaryFocusRequester: FocusRequester? = null
 ) {
     if (items.isEmpty()) return
     val pagerState = rememberPagerState(pageCount = { items.size })
+    var heroHasFocus by remember { mutableStateOf(false) }
 
-    LaunchedEffect(items.size) {
-        if (items.size > 1) {
+    LaunchedEffect(items.size, heroHasFocus) {
+        if (items.size > 1 && !heroHasFocus) {
             while (true) {
                 delay(6500L)
-                if (!pagerState.isScrollInProgress) {
+                if (!pagerState.isScrollInProgress && !heroHasFocus) {
                     val next = (pagerState.currentPage + 1) % items.size
                     pagerState.animateScrollToPage(next)
                 }
@@ -695,7 +893,7 @@ fun HeroCarousel(
         ScreenSizeClass.EXPANDED -> 370.dp
     }
 
-    Column(modifier = modifier) {
+    Column(modifier = modifier.onFocusChanged { heroHasFocus = it.hasFocus }) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -716,6 +914,7 @@ fun HeroCarousel(
                     store = store,
                     isWide = adaptive.sizeClass != ScreenSizeClass.COMPACT,
                     pageOffset = pageOffset,
+                    primaryFocusRequester = if (page == pagerState.currentPage) primaryFocusRequester else null,
                     onPlay = { onPlay(item) },
                     onDetail = { onDetail(item) }
                 )
@@ -761,6 +960,7 @@ private fun HeroSlide(
     store: AppStore,
     isWide: Boolean,
     pageOffset: Float = 0f,
+    primaryFocusRequester: FocusRequester? = null,
     onPlay: () -> Unit,
     onDetail: () -> Unit
 ) {
@@ -770,7 +970,9 @@ private fun HeroSlide(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .clickable(onClick = onDetail)
+            .pointerInput(item.id) {
+                detectTapGestures { onDetail() }
+            }
     ) {
         // Blurred ambient cinema backdrop with subtle parallax scale
         PosterArtwork(
@@ -933,7 +1135,10 @@ private fun HeroSlide(
                             contentColor = ObsidianColors.OnAmber
                         ),
                         shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .optionalFocusRequester(primaryFocusRequester)
+                            .tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
                         Spacer(Modifier.width(4.dp))
@@ -948,7 +1153,8 @@ private fun HeroSlide(
                             contentColor = ObsidianColors.TextPrimary,
                             containerColor = Color(0x44000000)
                         ),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
                         Text("影片详情")
                     }
@@ -1029,7 +1235,10 @@ fun ScanStatusBanner(
                         modifier = Modifier.weight(1f)
                     )
                     if (state.running) {
-                        IconButton(onClick = onCancel, modifier = Modifier.size(28.dp)) {
+                        IconButton(
+                            onClick = onCancel,
+                            modifier = Modifier.size(28.dp).tvFocusHighlight(CircleShape)
+                        ) {
                             Icon(
                                 Icons.Rounded.Close,
                                 contentDescription = "取消扫描",
@@ -1074,7 +1283,9 @@ fun EmptyLibraryPrompt(
     onLoginClick: () -> Unit,
     onChooseFolders: () -> Unit,
     onScanAll: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    primaryFocusRequester: FocusRequester? = null,
+    providerLabel: String = "夸克网盘"
 ) {
     Surface(
         shape = RoundedCornerShape(20.dp),
@@ -1109,9 +1320,9 @@ fun EmptyLibraryPrompt(
             Spacer(Modifier.height(8.dp))
             Text(
                 text = if (loggedIn) {
-                    "选择夸克网盘中的电影或剧集文件夹，自动匹配高清海报、豆瓣评分与外挂中文字幕。"
+                    "选择${providerLabel}中的电影或剧集文件夹，自动匹配高清海报、豆瓣评分与外挂中文字幕。"
                 } else {
-                    "直连你的夸克网盘，原生 4K 硬解播放、丝滑清晰度切换、高清海报墙，支持手机与平板全自适应。"
+                    "直连你的${providerLabel}，原生 4K 硬解播放、丝滑清晰度切换、高清海报墙，支持手机与电视大屏全自适应。"
                 },
                 color = ObsidianColors.TextSecondary,
                 style = MaterialTheme.typography.bodyMedium
@@ -1125,9 +1336,12 @@ fun EmptyLibraryPrompt(
                         contentColor = ObsidianColors.OnAmber
                     ),
                     shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 28.dp, vertical = 12.dp)
+                    contentPadding = PaddingValues(horizontal = 28.dp, vertical = 12.dp),
+                    modifier = Modifier
+                        .optionalFocusRequester(primaryFocusRequester)
+                        .tvFocusHighlight(RoundedCornerShape(12.dp))
                 ) {
-                    Text("登录夸克网盘", fontWeight = FontWeight.Bold)
+                    Text("登录$providerLabel", fontWeight = FontWeight.Bold)
                 }
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1137,7 +1351,10 @@ fun EmptyLibraryPrompt(
                             containerColor = ObsidianColors.Amber,
                             contentColor = ObsidianColors.OnAmber
                         ),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .optionalFocusRequester(primaryFocusRequester)
+                            .tvFocusHighlight(RoundedCornerShape(12.dp))
                     ) {
                         Text("选择网盘文件夹", fontWeight = FontWeight.Bold)
                     }
@@ -1145,7 +1362,8 @@ fun EmptyLibraryPrompt(
                         onClick = onScanAll,
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, ObsidianColors.Border),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = ObsidianColors.TextPrimary)
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = ObsidianColors.TextPrimary),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(12.dp))
                     ) {
                         Text("扫描全部文件")
                     }

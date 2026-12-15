@@ -15,6 +15,13 @@ namespace QuarkBoxNative
         public bool AutoMatch = true;
         public bool PreferOriginalStream = false;
         public long LastScanAt;
+        public string TmdbApiKey = "";
+        public string TmdbApiBase = "https://api.tmdb.org/3";
+        public string TmdbImageBase = "https://image.tmdb.org/t/p/w500";
+        public bool PreferTmdbScraper = true;
+        public string ExternalPlayerPath = "";
+        public bool AutoCloudSync = true;
+        public long LastCloudSyncAt;
     }
 
     public class QuarkUser
@@ -83,6 +90,7 @@ namespace QuarkBoxNative
         public string Fid = "";
         public string PickCode = "";
         public string Name = "";
+        public string Path = "";
         public string Ext = "";
         public bool IsDefault;
         public string LocalPath = ""; // populated when downloaded or local file
@@ -109,6 +117,7 @@ namespace QuarkBoxNative
         public int EpisodesCount;
         public bool DetailLoaded;
         public string Source = "";
+        public string CollectionName = "";
     }
 
     public class MediaItem
@@ -236,6 +245,59 @@ namespace QuarkBoxNative
         }
     }
 
+    public class MovieCollection
+    {
+        public string Id = "";
+        public string Title = "";
+        public List<MediaItem> Items = new List<MediaItem>();
+
+        public MediaItem CoverItem
+        {
+            get
+            {
+                if (Items == null || Items.Count == 0) return null;
+                var withCover = Items.Find(delegate(MediaItem x) { return !string.IsNullOrEmpty(x.Cover) || !string.IsNullOrEmpty(x.CoverRemote); });
+                return withCover ?? Items[0];
+            }
+        }
+
+        public double BestRating
+        {
+            get
+            {
+                double best = 0;
+                foreach (var it in Items) if (it.RatingValue > best) best = it.RatingValue;
+                return best;
+            }
+        }
+
+        public string YearSpan
+        {
+            get
+            {
+                int minY = int.MaxValue, maxY = 0;
+                foreach (var it in Items)
+                {
+                    int y = it.Year ?? (it.Meta != null && it.Meta.Year.HasValue ? it.Meta.Year.Value : 0);
+                    if (y > 1800)
+                    {
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+                if (maxY == 0) return Items.Count + " 部影片";
+                return minY == maxY ? (minY + " · " + Items.Count + " 部") : (minY + "–" + maxY + " · " + Items.Count + " 部");
+            }
+        }
+    }
+
+    public class LibraryDisplayEntry
+    {
+        public MediaItem Item;
+        public MovieCollection Collection;
+        public bool IsCollection { get { return Collection != null; } }
+    }
+
     public class FileProgress
     {
         public double Time;
@@ -311,6 +373,9 @@ namespace QuarkBoxNative
         public string Title = "";
         public int? Year;
         public string Kind = "movie";
+        public string Category = "";
+        public string Intro = "";
+        public string CustomCoverPath = "";
         public MetaSearchResult PickedMeta;
     }
 
@@ -341,6 +406,7 @@ namespace QuarkBoxNative
         public List<string> Durations = new List<string>();
         public string Intro = "";
         public string Source = "";
+        public string CollectionName = "";
     }
 
     public class ScanProgressState

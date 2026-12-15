@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using Microsoft.Win32;
 
 namespace QuarkBoxNative
 {
@@ -109,6 +111,7 @@ namespace QuarkBoxNative
                 FontSize = 12.5,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto
             };
+            InputMethod.SetIsInputMethodEnabled(tb, false);
             Grid.SetRow(tb, 2);
             root.Children.Add(tb);
 
@@ -479,9 +482,10 @@ namespace QuarkBoxNative
         public static ManualEditResult ShowManualEditDialog(Window owner, MediaItem item, AppStore store, MetadataService meta)
         {
             ManualEditResult result = null;
-            var win = CreateBaseDialog(owner, "编辑片名 / 手动识别海报", 700, 620);
+            var win = CreateBaseDialog(owner, "编辑片名 / 手动识别海报与简介", 740, 720);
 
             var root = new Grid { Margin = new Thickness(24) };
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -549,6 +553,7 @@ namespace QuarkBoxNative
                 FontSize = 13.5,
                 ToolTip = "年份（可选，如 2024）"
             };
+            InputMethod.SetIsInputMethodEnabled(yearInput, false);
             Grid.SetColumn(yearInput, 2);
             formGrid.Children.Add(yearInput);
 
@@ -575,10 +580,91 @@ namespace QuarkBoxNative
             Grid.SetRow(formGrid, 2);
             root.Children.Add(formGrid);
 
-            // Row 3: Action buttons
-            var actRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 14) };
+            // Row 3: Category + Custom Intro + Local Poster Import
+            string chosenCat = !string.IsNullOrEmpty(item.Category) ? item.Category : (chosenKind == "tv" ? "tv" : "movie");
+            string customCoverPath = "";
+            var customBox = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
+
+            var catRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
+            catRow.Children.Add(new TextBlock { Text = "分类：", FontSize = 12.5, Foreground = CinemaTheme.MutedBrush, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) });
+            var catBtns = new Dictionary<string, Button>();
+            string[][] catPairs = { new[] { "movie", "电影" }, new[] { "tv", "剧集" }, new[] { "anime", "动漫" }, new[] { "documentary", "纪录片" }, new[] { "variety", "综艺" } };
+            Action syncCatBtns = delegate
+            {
+                foreach (var kv in catBtns)
+                {
+                    bool act = kv.Key == chosenCat;
+                    kv.Value.Background = act ? CinemaTheme.AccentSoftBrush : CinemaTheme.GlassLightBrush;
+                    kv.Value.BorderBrush = act ? CinemaTheme.AccentBorderBrush : CinemaTheme.LineStrongBrush;
+                }
+            };
+            foreach (var cp in catPairs)
+            {
+                string ck = cp[0], cl = cp[1];
+                var cb = CinemaTheme.CreateGlassButton(cl, null, 30, 12);
+                cb.Margin = new Thickness(0, 0, 6, 0);
+                cb.Click += delegate { chosenCat = ck; syncCatBtns(); };
+                catBtns[ck] = cb;
+                catRow.Children.Add(cb);
+            }
+            syncCatBtns();
+
+            var importPosterBtn = CinemaTheme.CreateGlassButton("导入本地海报图片", null, 30, 12);
+            importPosterBtn.Margin = new Thickness(8, 0, 0, 0);
+            var posterStatus = new TextBlock { Text = "", FontSize = 11.5, Foreground = CinemaTheme.Accent2Brush, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+            importPosterBtn.Click += delegate
+            {
+                var ofd = new OpenFileDialog
+                {
+                    Title = "选择自定义海报图片",
+                    Filter = "图片文件 (*.jpg;*.jpeg;*.png;*.webp)|*.jpg;*.jpeg;*.png;*.webp"
+                };
+                if (ofd.ShowDialog(win) == true && File.Exists(ofd.FileName))
+                {
+                    try
+                    {
+                        byte[] bytes = File.ReadAllBytes(ofd.FileName);
+                        if (bytes.Length >= 500 && MetadataService.IsValidImageHeader(bytes))
+                        {
+                            customCoverPath = ofd.FileName;
+                            posterStatus.Text = "已选：" + Path.GetFileName(ofd.FileName);
+                        }
+                        else
+                        {
+                            posterStatus.Text = "图片格式无效，请选择 JPG/PNG/WebP";
+                        }
+                    }
+                    catch { posterStatus.Text = "读取图片失败"; }
+                }
+            };
+            catRow.Children.Add(importPosterBtn);
+            catRow.Children.Add(posterStatus);
+            customBox.Children.Add(catRow);
+
+            var introInput = new TextBox
+            {
+                Text = item.Meta != null ? (item.Meta.Intro ?? "") : "",
+                Height = 56,
+                AcceptsReturn = true,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Background = CinemaTheme.BgBrush,
+                Foreground = CinemaTheme.TextBrush,
+                CaretBrush = CinemaTheme.AccentBrush,
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 6, 10, 6),
+                FontSize = 12.5,
+                ToolTip = "剧情简介（可选，手动编辑后自动锁定）"
+            };
+            customBox.Children.Add(introInput);
+            Grid.SetRow(customBox, 3);
+            root.Children.Add(customBox);
+
+            // Row 4: Action buttons
+            var actRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 12) };
             var searchBtn = CinemaTheme.CreateIvoryButton("搜索并匹配海报", "search", 38, 13.5);
-            var saveOnlyBtn = CinemaTheme.CreateGlassButton("仅保存本地片名", "check", 38, 13.5);
+            var saveOnlyBtn = CinemaTheme.CreateGlassButton("保存本地设置并锁定", "check", 38, 13.5);
             saveOnlyBtn.Margin = new Thickness(10, 0, 0, 0);
             saveOnlyBtn.Click += delegate
             {
@@ -586,7 +672,16 @@ namespace QuarkBoxNative
                 if (t.Length == 0) return;
                 int yVal;
                 int? parsedYear = int.TryParse(yearInput.Text.Trim(), out yVal) && yVal >= 1900 && yVal <= 2035 ? (int?)yVal : null;
-                result = new ManualEditResult { Action = "save_title", Title = t, Year = parsedYear, Kind = chosenKind };
+                result = new ManualEditResult
+                {
+                    Action = "save_title",
+                    Title = t,
+                    Year = parsedYear,
+                    Kind = chosenKind,
+                    Category = chosenCat,
+                    Intro = introInput.Text.Trim(),
+                    CustomCoverPath = customCoverPath
+                };
                 win.Close();
             };
             actRow.Children.Add(searchBtn);
@@ -603,7 +698,7 @@ namespace QuarkBoxNative
                 };
                 actRow.Children.Add(unlockBtn);
             }
-            Grid.SetRow(actRow, 3);
+            Grid.SetRow(actRow, 4);
             root.Children.Add(actRow);
 
             var resultsPanel = new WrapPanel();
@@ -612,7 +707,7 @@ namespace QuarkBoxNative
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 Content = resultsPanel
             };
-            Grid.SetRow(scroll, 4);
+            Grid.SetRow(scroll, 5);
             root.Children.Add(scroll);
 
             Action doSearch = async delegate
@@ -679,7 +774,17 @@ namespace QuarkBoxNative
                         {
                             int yVal;
                             int? parsedYear = int.TryParse(yearInput.Text.Trim(), out yVal) && yVal >= 1900 && yVal <= 2035 ? (int?)yVal : lr.Year;
-                            result = new ManualEditResult { Action = "apply_meta", Title = lr.Title, Year = parsedYear, Kind = chosenKind, PickedMeta = lr };
+                            result = new ManualEditResult
+                            {
+                                Action = "apply_meta",
+                                Title = lr.Title,
+                                Year = parsedYear,
+                                Kind = chosenKind,
+                                Category = chosenCat,
+                                Intro = introInput.Text.Trim(),
+                                CustomCoverPath = customCoverPath,
+                                PickedMeta = lr
+                            };
                             win.Close();
                         };
                         resultsPanel.Children.Add(btn);
@@ -703,6 +808,164 @@ namespace QuarkBoxNative
             win.Loaded += delegate { doSearch(); };
             win.ShowDialog();
             return result;
+        }
+
+        public static void ShowFileInfoDialog(Window owner, MediaItem item, MediaFile file, Action onPlay, Action onPlayExternal)
+        {
+            if (item == null || file == null) return;
+            var win = CreateBaseDialog(owner, "视频文件详情", 560, 340);
+            var root = new StackPanel { Margin = new Thickness(24) };
+
+            root.Children.Add(new TextBlock { Text = "完整文件名与云端路径", FontSize = 17, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(0, 0, 0, 12) });
+            var nameBox = new TextBox
+            {
+                Text = file.Name ?? "",
+                IsReadOnly = true,
+                TextWrapping = TextWrapping.Wrap,
+                Background = CinemaTheme.BgBrush,
+                Foreground = CinemaTheme.Accent2Brush,
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 8, 10, 8),
+                FontSize = 13.5,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            InputMethod.SetIsInputMethodEnabled(nameBox, false);
+            root.Children.Add(nameBox);
+
+            string p = !string.IsNullOrEmpty(file.Path) ? file.Path : (item.SourcePath ?? "/");
+            root.Children.Add(new TextBlock { Text = "网盘路径：" + p, FontSize = 12.5, Foreground = CinemaTheme.MutedBrush, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6) });
+            string prov = string.Equals(file.Provider, "115", StringComparison.OrdinalIgnoreCase) ? "115 网盘" : "夸克网盘";
+            string qLbl = file.Quality != null ? (file.Quality.Label ?? "") : "";
+            root.Children.Add(new TextBlock
+            {
+                Text = "规格：" + prov + " · " + (file.Ext ?? "").ToUpperInvariant() + " · " + JsonHelper.FormatBytes(file.Size) + (string.IsNullOrEmpty(qLbl) ? "" : (" · " + qLbl)),
+                FontSize = 12.5,
+                Foreground = CinemaTheme.Muted2Brush,
+                Margin = new Thickness(0, 0, 0, 20)
+            });
+
+            var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            var copyBtn = CinemaTheme.CreateGlassButton("复制文件名", null, 36, 13);
+            copyBtn.Click += delegate
+            {
+                try { Clipboard.SetText(file.Name ?? ""); copyBtn.Content = "已复制 ✓"; } catch { }
+            };
+            btns.Children.Add(copyBtn);
+
+            if (onPlayExternal != null)
+            {
+                var extBtn = CinemaTheme.CreateGlassButton("外部播放器", "play", 36, 13);
+                extBtn.Margin = new Thickness(10, 0, 0, 0);
+                extBtn.Click += delegate { win.Close(); onPlayExternal(); };
+                btns.Children.Add(extBtn);
+            }
+
+            if (onPlay != null)
+            {
+                var playBtn = CinemaTheme.CreateIvoryButton("立即播放", "play", 36, 13.5);
+                playBtn.Margin = new Thickness(10, 0, 0, 0);
+                playBtn.Click += delegate { win.Close(); onPlay(); };
+                btns.Children.Add(playBtn);
+            }
+
+            root.Children.Add(btns);
+            win.Content = root;
+            win.ShowDialog();
+        }
+
+        public static void ShowLanSyncDialog(Window owner, AppStore store)
+        {
+            var server = new LanSyncServer(store);
+            try
+            {
+                server.Start();
+            }
+            catch (Exception ex)
+            {
+                ShowConfirm(owner, "局域网服务启动失败", ex.Message, "确定", true);
+                return;
+            }
+
+            var win = CreateBaseDialog(owner, "跨端局域网同步（Windows -> 手机 / TV）", 520, 490);
+            win.Closed += delegate { server.Dispose(); };
+
+            var root = new StackPanel { Margin = new Thickness(24), HorizontalAlignment = HorizontalAlignment.Center };
+            root.Children.Add(new TextBlock
+            {
+                Text = "局域网极速同步片库与海报",
+                FontSize = 18,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.TextBrush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 6)
+            });
+            root.Children.Add(new TextBlock
+            {
+                Text = "在手机或 TV 端「设置 → 跨端片库同步」输入下方地址并拉取。\n全程仅在本地局域网传输，绝不发送任何网盘 Cookie 或 API Key。",
+                FontSize = 12.5,
+                Foreground = CinemaTheme.MutedBrush,
+                TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 14)
+            });
+
+            var qrWrap = new Border
+            {
+                Width = 216,
+                Height = 216,
+                CornerRadius = new CornerRadius(14),
+                Background = Brushes.White,
+                Padding = new Thickness(10),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 14),
+                Child = new Image { Source = QrCodeEncoder.RenderToBitmap(server.SyncUrl, 5, 2), Stretch = Stretch.Uniform }
+            };
+            root.Children.Add(qrWrap);
+
+            root.Children.Add(new TextBlock
+            {
+                Text = "一次性 6 位安全 PIN：" + server.Pin,
+                FontSize = 13.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.Accent2Brush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 8)
+            });
+
+            var urlBox = new TextBox
+            {
+                Text = server.SyncUrl,
+                IsReadOnly = true,
+                Width = 440,
+                Height = 36,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Background = CinemaTheme.BgBrush,
+                Foreground = CinemaTheme.TextBrush,
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 0, 10, 0),
+                FontSize = 13,
+                Margin = new Thickness(0, 0, 0, 14)
+            };
+            InputMethod.SetIsInputMethodEnabled(urlBox, false);
+            root.Children.Add(urlBox);
+
+            var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+            var copyBtn = CinemaTheme.CreateIvoryButton("复制同步地址", "check", 38, 13.5);
+            copyBtn.Click += delegate
+            {
+                try { Clipboard.SetText(server.SyncUrl); copyBtn.Content = "已复制同步地址 ✓"; } catch { }
+            };
+            var closeBtn = CinemaTheme.CreateGlassButton("关闭服务", "close", 38, 13.5);
+            closeBtn.Margin = new Thickness(12, 0, 0, 0);
+            closeBtn.Click += delegate { win.Close(); };
+            btns.Children.Add(copyBtn);
+            btns.Children.Add(closeBtn);
+            root.Children.Add(btns);
+
+            win.Content = root;
+            win.ShowDialog();
         }
 
         public static MetaSearchResult ShowRematchDialog(Window owner, MediaItem item, AppStore store, MetadataService meta)

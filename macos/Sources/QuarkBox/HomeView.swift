@@ -1,4 +1,5 @@
 import SwiftUI
+import QuarkBoxCore
 
 struct HomeView: View {
     @EnvironmentObject var app: AppState
@@ -266,6 +267,20 @@ struct PosterShelfRow: View {
     let onPlay: (MediaItem) -> Void
 
     @State private var anchorIdx: Int = 0
+    @State private var anchorID: String?
+
+    private func scroll(by offset: Int, using proxy: ScrollViewProxy) {
+        guard !items.isEmpty else { return }
+        let last = items.count - 1
+        let current = min(max(0, anchorIdx), last)
+        let next = min(max(0, current + offset), last)
+        let id = items[next].id
+        anchorIdx = next
+        anchorID = id
+        withAnimation(.easeOut(duration: 0.28)) {
+            proxy.scrollTo(id, anchor: .leading)
+        }
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -278,10 +293,7 @@ struct PosterShelfRow: View {
 
                     if items.count > 4 {
                         Button {
-                            anchorIdx = max(0, anchorIdx - 3)
-                            withAnimation(.easeOut(duration: 0.28)) {
-                                proxy.scrollTo(items[anchorIdx].id, anchor: .leading)
-                            }
+                            scroll(by: -3, using: proxy)
                         } label: {
                             Image(systemName: "chevron.left")
                                 .font(.system(size: 12, weight: .bold))
@@ -293,10 +305,7 @@ struct PosterShelfRow: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            anchorIdx = min(max(0, items.count - 1), anchorIdx + 3)
-                            withAnimation(.easeOut(duration: 0.28)) {
-                                proxy.scrollTo(items[anchorIdx].id, anchor: .leading)
-                            }
+                            scroll(by: 3, using: proxy)
                         } label: {
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 12, weight: .bold))
@@ -329,6 +338,15 @@ struct PosterShelfRow: View {
                     }
                     .padding(.horizontal, 36)
                     .padding(.vertical, 6)
+                }
+                .onChange(of: items.map(\.id)) { ids in
+                    guard let anchorID else { return }
+                    let index = ids.firstIndex(of: anchorID)
+                    anchorIdx = index ?? 0
+                    self.anchorID = index == nil ? ids.first : anchorID
+                    if let id = self.anchorID {
+                        proxy.scrollTo(id, anchor: .leading)
+                    }
                 }
             }
         }

@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "hardsubFilenames": [
+    { "name": "钢之炼金术师完结篇：复仇者斯卡（2022-5） 内嵌简中.mp4", "expected": true },
+    { "name": "Movie.2024.1080p.Hardsub.mp4", "expected": true },
+    { "name": "Example.Film.[HC].2023.mp4", "expected": true },
+    { "name": "复联4：终局之战「亓雨限定版」.mp4", "expected": false }
+  ],
+  "chineseAliases": [
+    { "input": "复联4：终局之战", "expectedPrefix": "复仇者联盟" },
+    { "input": "钢炼：完结篇", "expectedPrefix": "钢之炼金术师" },
+    { "input": "权游 第八季", "expectedPrefix": "权力的游戏" }
+  ],
+  "expectedThresholds": {
+    "letterboxDarkLum": 18,
+    "letterboxRowDarkLum": 22,
+    "letterboxStrokeLum": 140,
+    "letterboxMaxChannel": 160,
+    "minLetterboxTextRows": 5,
+    "stationarityThreshold": 0.70,
+    "maskChangeThreshold": 0.15,
+    "minRuntimeRatio": 0.55,
+    "maxRuntimeOverSec": 90.0,
+    "clusterTightSec": 6.0,
+    "clusterTightBonus": 220,
+    "clusterWideSec": 15.0,
+    "clusterWideBonus": 80,
+    "outlierSec": 45.0,
+    "outlierPenalty": 180,
+    "exactYearBonus": 120
+  }
+}

@@ -1,4 +1,5 @@
 import SwiftUI
+import QuarkBoxCore
 
 struct HomeViewIOS: View {
     @EnvironmentObject var app: AppStateIOS
@@ -449,6 +450,7 @@ struct LibraryViewIOS: View {
     @State private var query: String = ""
     @State private var filter: String = "all" // all | movie | tv
     @State private var sortBy: String = "added" // added | rating | year
+    @State private var groupCollections: Bool = true
 
     private var filtered: [MediaItem] {
         var list = app.library
@@ -471,6 +473,11 @@ struct LibraryViewIOS: View {
         return list
     }
 
+    private var displayEntries: [LibraryDisplayEntry] {
+        let enableCols = groupCollections && filter != "tv" && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return MediaParser.buildLibraryDisplayEntries(filtered, groupMovieCollections: enableCols)
+    }
+
     var body: some View {
         let colsCount = hSize == .regular ? 5 : 3
         let cols = Array(repeating: GridItem(.flexible(), spacing: 12), count: colsCount)
@@ -482,6 +489,11 @@ struct LibraryViewIOS: View {
                         filterPill("全部 (\(app.library.count))", active: filter == "all") { filter = "all" }
                         filterPill("电影", active: filter == "movie") { filter = "movie" }
                         filterPill("剧集", active: filter == "tv") { filter = "tv" }
+                        if filter != "tv" && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            filterPill(groupCollections ? "合集：开" : "合集：关", active: groupCollections) {
+                                withAnimation(.easeOut(duration: 0.18)) { groupCollections.toggle() }
+                            }
+                        }
                         Divider().frame(height: 18)
                         filterPill("最新入库", active: sortBy == "added") { sortBy = "added" }
                         filterPill("豆瓣高分", active: sortBy == "rating") { sortBy = "rating" }
@@ -491,11 +503,18 @@ struct LibraryViewIOS: View {
                 }
 
                 LazyVGrid(columns: cols, spacing: 16) {
-                    ForEach(filtered) { item in
-                        NavigationLink(destination: DetailViewIOS(itemId: item.id)) {
-                            PosterCardIOS(item: item, store: app.store, width: hSize == .regular ? 142 : 108)
+                    ForEach(displayEntries) { entry in
+                        if let col = entry.collection {
+                            NavigationLink(destination: CollectionDetailViewIOS(collection: col)) {
+                                CollectionCardIOS(collection: col, store: app.store, width: hSize == .regular ? 142 : 108)
+                            }
+                            .buttonStyle(.plain)
+                        } else if let item = entry.item {
+                            NavigationLink(destination: DetailViewIOS(itemId: item.id)) {
+                                PosterCardIOS(item: item, store: app.store, width: hSize == .regular ? 142 : 108)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -503,6 +522,7 @@ struct LibraryViewIOS: View {
             }
             .padding(.top, 8)
         }
+        .scrollDismissesKeyboard(.interactively)
         .background(CinemaTheme.bg.ignoresSafeArea())
         .navigationTitle("全部片库")
         .searchable(text: $query, prompt: "搜索片名、原名或类型…")
@@ -519,6 +539,125 @@ struct LibraryViewIOS: View {
                 .clipShape(Capsule())
         }
         .buttonStyle(.plain)
+    }
+}
+
+struct CollectionCardIOS: View {
+    let collection: MovieCollection
+    let store: AppStore
+    var width: CGFloat = 112
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            VStack(spacing: 2) {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(CinemaTheme.amber.opacity(0.28))
+                    .frame(width: width * 0.82, height: 3.5)
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(CinemaTheme.amber.opacity(0.5))
+                    .frame(width: width * 0.91, height: 3.5)
+                ZStack {
+                    if let cover = collection.coverItem {
+                        PosterImageView(item: cover, store: store, cornerRadius: 11)
+                            .frame(width: width, height: width * 1.48)
+                    } else {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(CinemaTheme.surfaceElevated)
+                            .frame(width: width, height: width * 1.48)
+                    }
+                    VStack {
+                        HStack {
+                            Text("合集·\(collection.items.count)部")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(CinemaTheme.bg)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(CinemaTheme.amber)
+                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            Spacer()
+                            if collection.bestRating > 0.1 {
+                                Text(String(format: "%.1f", collection.bestRating))
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundColor(CinemaTheme.amberBright)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.black.opacity(0.75))
+                                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            }
+                        }
+                        .padding(6)
+                        Spacer()
+                    }
+                }
+                .frame(width: width, height: width * 1.48)
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(CinemaTheme.amber.opacity(0.55), lineWidth: 1.1))
+            }
+
+            Text(collection.title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(CinemaTheme.ivory)
+                .lineLimit(1)
+                .frame(width: width, alignment: .leading)
+
+            Text(collection.yearSpan)
+                .font(.system(size: 10.5))
+                .foregroundColor(CinemaTheme.amber)
+                .lineLimit(1)
+        }
+    }
+}
+
+struct CollectionDetailViewIOS: View {
+    @EnvironmentObject var app: AppStateIOS
+    @Environment(\.horizontalSizeClass) private var hSize
+    let collection: MovieCollection
+
+    var body: some View {
+        let colsCount = hSize == .regular ? 5 : 3
+        let cols = Array(repeating: GridItem(.flexible(), spacing: 12), count: colsCount)
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(collection.title)
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundColor(CinemaTheme.ivory)
+                        Text("电影系列合集 · \(collection.yearSpan)")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(CinemaTheme.amberBright)
+                    }
+                    Spacer()
+                    if let first = collection.items.first {
+                        Button { app.play(item: first) } label: {
+                            Label("播第 1 部", systemImage: "play.fill")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(CinemaTheme.bg)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(CinemaTheme.amber)
+                                .clipShape(Capsule())
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+
+                LazyVGrid(columns: cols, spacing: 16) {
+                    ForEach(collection.items) { movie in
+                        NavigationLink(destination: DetailViewIOS(itemId: movie.id)) {
+                            PosterCardIOS(item: movie, store: app.store, width: hSize == .regular ? 142 : 108)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 28)
+            }
+        }
+        .background(CinemaTheme.bg.ignoresSafeArea())
+        .navigationTitle(collection.title)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -838,6 +977,11 @@ struct RematchSheetIOS: View {
                 HStack(spacing: 8) {
                     TextField("输入正确片名（仅改本地并锁定，绝不改网盘原名）", text: $query)
                         .textFieldStyle(.roundedBorder)
+                        .submitLabel(.search)
+                        .onSubmit {
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                            searchNow()
+                        }
                     Button("搜索") { searchNow() }
                         .buttonStyle(.borderedProminent)
                         .tint(CinemaTheme.amber)

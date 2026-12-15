@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import QuarkBoxCore
 
 public final class ImageCache {
     public static let shared = ImageCache()

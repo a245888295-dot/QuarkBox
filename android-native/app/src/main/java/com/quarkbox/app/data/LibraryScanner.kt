@@ -3,12 +3,20 @@ package com.quarkbox.app.data
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class LibraryScanner(
     private val store: AppStore,
@@ -18,6 +26,9 @@ class LibraryScanner(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var scanJob: Job? = null
+    private val runningGuard = AtomicBoolean(false)
+    @Volatile private var scanToken = 0L
+    @Volatile private var baselineIds: Set<String> = emptySet()
 
     private val _state = MutableStateFlow(ScanProgressState())
     val stateFlow: StateFlow<ScanProgressState> = _state.asStateFlow()
@@ -25,11 +36,69 @@ class LibraryScanner(
     val isRunning: Boolean get() = _state.value.running
 
     fun cancel() {
+        runningGuard.set(false)
         scanJob?.cancel()
     }
 
-    fun startScan(roots: List<ScanRoot>? = null, forceRevalidateMeta: Boolean = false) {
-        if (isRunning) return
+    private fun reconcileUserEdits(list: MutableList<MediaItem>) {
+        val latest = store.library
+        val latestById = latest.associateBy { it.id }
+        // User-deleted IDs that existed when this scan started must stay deleted.
+        val deleted = baselineIds.filter { it !in latestById }.toSet()
+        if (deleted.isNotEmpty()) {
+            list.removeAll { it.id in deleted }
+        }
+        // Merge user edits (manual locks / in-place edits) that landed while scanning.
+        for (i in list.indices) {
+            val cur = list[i]
+            val fresh = latestById[cur.id] ?: continue
+            if (fresh == cur) continue
+            list[i] = if (fresh.manualLocked) {
+                cur.copy(
+                    title = fresh.title.ifBlank { cur.title },
+                    kind = fresh.kind.ifBlank { cur.kind },
+                    category = fresh.category.ifBlank { cur.category },
+                    year = fresh.year ?: cur.year,
+                    coverLocal = fresh.coverLocal,
+                    coverRemote = fresh.coverRemote,
+                    meta = fresh.meta,
+                    manualLocked = true,
+                    updatedAt = fresh.updatedAt
+                )
+            } else {
+                cur.copy(
+                    title = fresh.title.ifBlank { cur.title },
+                    category = fresh.category.ifBlank { cur.category },
+                    year = fresh.year ?: cur.year,
+                    coverLocal = fresh.coverLocal.ifBlank { cur.coverLocal },
+                    coverRemote = fresh.coverRemote.ifBlank { cur.coverRemote },
+                    meta = fresh.meta ?: cur.meta,
+                    updatedAt = fresh.updatedAt
+                )
+            }
+        }
+    }
+
+    fun startAppendScan(extraRoots: List<ScanRoot>) {
+        if (runningGuard.get() || extraRoots.isEmpty()) return
+        val existingRoots = store.config.scanRoots
+        val mergedRoots = ArrayList<ScanRoot>(existingRoots)
+        val seenRoots = existingRoots.map { "${it.provider.ifBlank { "quark" }}:${it.fid}" }.toHashSet()
+        for (r in extraRoots) {
+            val rk = "${r.provider.ifBlank { "quark" }}:${r.fid}"
+            if (seenRoots.add(rk)) mergedRoots.add(r)
+        }
+        store.updateConfig { it.copy(scanRoots = mergedRoots) }
+        startScan(roots = extraRoots, appendToLibrary = true)
+    }
+
+    fun startScan(
+        roots: List<ScanRoot>? = null,
+        forceRevalidateMeta: Boolean = false,
+        appendToLibrary: Boolean = false
+    ) {
+        if (!runningGuard.compareAndSet(false, true)) return
+        val token = ++scanToken
         val useRoots = when {
             !roots.isNullOrEmpty() -> roots
             store.config.scanRoots.isNotEmpty() -> store.config.scanRoots
@@ -42,6 +111,8 @@ class LibraryScanner(
         }
 
         scanJob = scope.launch {
+            metadata.clearSessionMemo()
+            baselineIds = store.library.map { it.id }.toSet()
             _state.value = ScanProgressState(
                 running = true,
                 phase = "scanning",
@@ -86,7 +157,7 @@ class LibraryScanner(
                         }
                     }
                 }
-                val merged = grouped.map { item ->
+                val newlyMerged = grouped.map { item ->
                     val prevLocked = oldByKey[item.key.lowercase()]?.takeIf { it.manualLocked }
                         ?: item.files.firstNotNullOfOrNull { oldLockedByFid[it.fid] }
                     if (prevLocked != null) {
@@ -119,9 +190,20 @@ class LibraryScanner(
                             )
                         } else item
                     }
-                }.toMutableList()
+                }
 
-                store.setLibrary(merged)
+                val merged: MutableList<MediaItem> = if (appendToLibrary && store.library.isNotEmpty()) {
+                    val newFids = newlyMerged.flatMap { it.files }.map { it.fid }.filter { it.isNotBlank() }.toHashSet()
+                    val newKeys = newlyMerged.map { it.key.lowercase() }.toHashSet()
+                    val keptExisting = store.library.filter { old ->
+                        old.key.lowercase() !in newKeys && old.files.none { it.fid in newFids }
+                    }
+                    mergeDuplicateItemsByMetadata(keptExisting + newlyMerged).toMutableList()
+                } else {
+                    newlyMerged.toMutableList()
+                }
+
+                store.setLibrary(merged.toList())
                 store.updateConfig { it.copy(lastScanAt = System.currentTimeMillis()) }
 
                 _state.value = _state.value.copy(
@@ -140,27 +222,14 @@ class LibraryScanner(
                             metadataTotal = indices.size,
                             metadataDone = 0
                         )
-                        indices.forEachIndexed { pos, idx ->
-                            val current = merged[idx]
-                            _state.value = _state.value.copy(
-                                message = "正在精准匹配海报 (${pos + 1}/${indices.size})：${current.title}",
-                                metadataDone = pos
-                            )
-                            val updated = runCatching { metadata.matchAndApply(current) }.getOrNull()
-                            if (updated != null) {
-                                merged[idx] = updated
-                                store.setLibrary(merged.toList())
-                            }
-                            _state.value = _state.value.copy(metadataDone = pos + 1)
-                        }
+                        enrichUnmatched(merged, indices)
                     }
                 }
 
                 // Post-metadata smart deduplication: merge same movie/TV saved across messy duplicate folders!
-                val deduped = mergeDuplicateItemsByMetadata(merged)
-                if (deduped.size != merged.size) {
-                    store.setLibrary(deduped)
-                }
+                val deduped = mergeDuplicateItemsByMetadata(merged).toMutableList()
+                reconcileUserEdits(deduped)
+                store.setLibrary(deduped.toList())
 
                 val summary = if (noiseCount > 0) {
                     "已智能归类 ${deduped.size} 部影视（自动过滤 $noiseCount 个花絮/非影视/碎片文件）"
@@ -168,27 +237,39 @@ class LibraryScanner(
                     "已智能归类 ${deduped.size} 部影视作品"
                 }
 
-                _state.value = ScanProgressState(
-                    running = false,
-                    phase = "done",
-                    itemsTotal = deduped.size,
-                    filesFound = videos.size,
-                    filteredNoiseCount = noiseCount,
-                    message = summary
-                )
+                if (token == scanToken) {
+                    runningGuard.set(false)
+                    _state.value = ScanProgressState(
+                        running = false,
+                        phase = "done",
+                        itemsTotal = deduped.size,
+                        filesFound = videos.size,
+                        filteredNoiseCount = noiseCount,
+                        message = summary
+                    )
+                }
             } catch (_: CancellationException) {
-                _state.value = ScanProgressState(
-                    running = false,
-                    phase = "cancelled",
-                    message = "已取消扫描"
-                )
+                if (token == scanToken) {
+                    runningGuard.set(false)
+                    _state.value = ScanProgressState(
+                        running = false,
+                        phase = "cancelled",
+                        message = "已取消扫描"
+                    )
+                }
             } catch (e: Exception) {
-                _state.value = ScanProgressState(
-                    running = false,
-                    phase = "error",
-                    error = e.message ?: "未知错误",
-                    message = "扫描失败：${e.message ?: "请检查网络或重新登录"}"
-                )
+                if (token == scanToken) {
+                    runningGuard.set(false)
+                    _state.value = ScanProgressState(
+                        running = false,
+                        phase = "error",
+                        error = e.message ?: "未知错误",
+                        message = "扫描失败：${e.message ?: "请检查网络或重新登录"}"
+                    )
+                }
+            } finally {
+                metadata.clearSessionMemo()
+                if (token == scanToken) runningGuard.set(false)
             }
         }
     }
@@ -208,11 +289,11 @@ class LibraryScanner(
         val titleAbsorbed = HashSet<Int>()
         for (i in titleWork.indices) {
             if (i in titleAbsorbed) continue
-            var a = titleWork[i]
-            val keysA = extractComparableTitleKeys(a).toMutableSet()
+            val keysA = extractComparableTitleKeys(titleWork[i]).toMutableSet()
             if (keysA.isEmpty()) continue
             for (j in (i + 1) until titleWork.size) {
                 if (j in titleAbsorbed) continue
+                val a = titleWork[i]
                 val b = titleWork[j]
                 if (a.kind != b.kind) continue
                 if (a.meta != null && b.meta != null &&
@@ -224,8 +305,7 @@ class LibraryScanner(
                 if (!areYearsCompatibleForMerge(a, b)) continue
                 val keysB = extractComparableTitleKeys(b)
                 if (keysA.none { it in keysB }) continue
-                a = mergeItems(a, b)
-                titleWork[i] = a
+                titleWork[i] = mergeItems(a, b)
                 keysA.addAll(keysB)
                 titleAbsorbed.add(j)
             }
@@ -355,7 +435,7 @@ class LibraryScanner(
     }
 
     private fun mergeItems(target: MediaItem, src: MediaItem): MediaItem {
-        val preferSrcMeta = src.meta != null && (
+        val preferSrcMeta = !target.manualLocked && src.meta != null && (
             target.meta == null ||
                 (src.meta.source == "douban" && target.meta.source != "douban") ||
                 (src.meta.detailLoaded && !target.meta.detailLoaded)
@@ -410,8 +490,109 @@ class LibraryScanner(
         )
     }
 
+    private data class PosterResult(val index: Int, val item: MediaItem, val matched: Boolean)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun enrichUnmatched(merged: MutableList<MediaItem>, indices: List<Int>): Int {
+        val useTmdb = store.config.preferTmdbScraper && store.config.tmdbApiKey.isNotBlank()
+        val coverSlots = Semaphore(8)
+        val searchSlots = if (useTmdb) Semaphore(8) else Semaphore(4)
+        val (covers, searches) = indices.partition { metadata.canDownloadCoverOnly(merged[it]) }
+        val results = Channel<PosterResult>(Channel.BUFFERED)
+        var matched = 0
+        var pending = 0
+        var lastSave = System.nanoTime()
+
+        fun flush() {
+            store.setLibrary(merged.toList())
+            pending = 0
+            lastSave = System.nanoTime()
+        }
+
+        try {
+            coroutineScope {
+                fun submit(idx: Int, coverOnly: Boolean) {
+                    val original = merged[idx]
+                    val slots = if (coverOnly) coverSlots else searchSlots
+                    launch {
+                        slots.withPermit {
+                            val meta = original.meta
+                            val inconsistent = !coverOnly && meta != null && !metadata.isMetaConsistentWithLocal(original, meta)
+                            val current = if (inconsistent) {
+                                original.copy(title = original.rawTitle.ifBlank { original.title },
+                                    meta = null, coverLocal = "", coverRemote = "")
+                            } else original
+                            val updated = try {
+                                val primary = if (coverOnly) metadata.ensureCoverDownloaded(current)
+                                else metadata.matchAndApply(current, fastBatchMode = true)
+                                if (primary == null && coverOnly) metadata.matchAndApply(current, fastBatchMode = true)
+                                else primary
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                null
+                            }
+                            val finalItem = when {
+                                updated != null -> updated
+                                inconsistent -> original
+                                else -> current
+                            }
+                            results.send(PosterResult(idx, finalItem, updated != null))
+                        }
+                    }
+                }
+                covers.forEach { submit(it, true) }
+                searches.forEach { submit(it, false) }
+
+                // Only this consumer mutates the library, progress and save deadline.
+                var done = 0
+                while (done < indices.size) {
+                    val remaining = 800L - (System.nanoTime() - lastSave) / 1_000_000L
+                    val result = select<PosterResult?> {
+                        results.onReceive { it }
+                        if (pending > 0) onTimeout(remaining.coerceAtLeast(0L)) { null }
+                    }
+                    if (result == null) {
+                        reconcileUserEdits(merged)
+                    }
+                    if (result == null) { flush() }
+                    if (result == null) continue
+                    merged[result.index] = result.item
+                    if (result.matched) matched++
+                    done++
+                    pending++
+                    _state.value = _state.value.copy(
+                        message = "正在补全海报 ($done/${indices.size})：${result.item.title}",
+                        metadataDone = done
+                    )
+                    if (done < indices.size && (pending >= 4 || System.nanoTime() - lastSave >= 800_000_000L)) {
+                        reconcileUserEdits(merged)
+                    }
+                    if (done < indices.size && (pending >= 4 || System.nanoTime() - lastSave >= 800_000_000L)) {
+                        flush()
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            while (true) {
+                val buffered = results.tryReceive().getOrNull() ?: break
+                merged[buffered.index] = buffered.item
+                if (buffered.matched) matched++
+                pending++
+            }
+            if (pending > 0) {
+                reconcileUserEdits(merged)
+                flush()
+            }
+            throw e
+        }
+        // Both callers persist the final snapshot after deduplication.
+        return matched
+    }
+
     fun enrichMissingPosters() {
-        if (isRunning) return
+        if (!runningGuard.compareAndSet(false, true)) return
+        val token = ++scanToken
         val currentList = store.library.toMutableList()
         val missingIndices = currentList.indices.filter { idx ->
             val it = currentList[idx]
@@ -420,6 +601,7 @@ class LibraryScanner(
             meta == null || !metadata.isMetaConsistentWithLocal(it, meta) || !store.hasLocalCover(it)
         }
         if (missingIndices.isEmpty()) {
+            runningGuard.set(false)
             _state.value = ScanProgressState(
                 running = false,
                 phase = "done",
@@ -429,6 +611,8 @@ class LibraryScanner(
         }
 
         scanJob = scope.launch {
+            metadata.clearSessionMemo()
+            baselineIds = store.library.map { it.id }.toSet()
             _state.value = ScanProgressState(
                 running = true,
                 phase = "metadata",
@@ -436,42 +620,37 @@ class LibraryScanner(
                 metadataDone = 0,
                 message = "正在智能校验与补全海报…"
             )
-            var matched = 0
             try {
-                missingIndices.forEachIndexed { pos, idx ->
-                    val item = currentList[idx]
-                    val cleanItem = if (item.meta != null && !metadata.isMetaConsistentWithLocal(item, item.meta)) {
-                        item.copy(title = item.rawTitle.ifBlank { item.title }, meta = null, coverLocal = "", coverRemote = "")
-                    } else item
-                    currentList[idx] = cleanItem
-                    _state.value = _state.value.copy(
-                        message = "正在精准匹配 (${pos + 1}/${missingIndices.size})：${cleanItem.title}",
-                        metadataDone = pos
+                val matched = enrichUnmatched(currentList, missingIndices)
+                val deduped = mergeDuplicateItemsByMetadata(currentList).toMutableList()
+                reconcileUserEdits(deduped)
+                store.setLibrary(deduped.toList())
+                if (token == scanToken) {
+                    runningGuard.set(false)
+                    _state.value = ScanProgressState(
+                        running = false,
+                        phase = "done",
+                        message = if (matched > 0) "已精准校验并补全 $matched 张高清海报" else "海报智能校验完成"
                     )
-                    val updated = runCatching { metadata.matchAndApply(cleanItem) }.getOrNull()
-                    if (updated != null) {
-                        matched++
-                        currentList[idx] = updated
-                    }
-                    store.setLibrary(currentList.toList())
-                    _state.value = _state.value.copy(metadataDone = pos + 1)
                 }
-                val deduped = mergeDuplicateItemsByMetadata(currentList)
-                if (deduped.size != currentList.size) store.setLibrary(deduped)
-                _state.value = ScanProgressState(
-                    running = false,
-                    phase = "done",
-                    message = if (matched > 0) "已精准校验并补全 $matched 张高清海报" else "海报智能校验完成"
-                )
             } catch (_: CancellationException) {
-                _state.value = ScanProgressState(running = false, phase = "cancelled", message = "已停止匹配")
+                if (token == scanToken) {
+                    runningGuard.set(false)
+                    _state.value = ScanProgressState(running = false, phase = "cancelled", message = "已停止匹配")
+                }
             } catch (e: Exception) {
-                _state.value = ScanProgressState(
-                    running = false,
-                    phase = "error",
-                    error = e.message.orEmpty(),
-                    message = "补全失败：${e.message}"
-                )
+                if (token == scanToken) {
+                    runningGuard.set(false)
+                    _state.value = ScanProgressState(
+                        running = false,
+                        phase = "error",
+                        error = e.message.orEmpty(),
+                        message = "补全失败：${e.message}"
+                    )
+                }
+            } finally {
+                metadata.clearSessionMemo()
+                if (token == scanToken) runningGuard.set(false)
             }
         }
     }
@@ -502,10 +681,11 @@ class LibraryScanner(
             val withPath = e.copy(path = fullPath, provider = provider)
             when {
                 e.isDir -> {
+                    if (e.name.equals(QuarkClient.SYNC_FOLDER_NAME, ignoreCase = true)) continue
                     _state.value = _state.value.copy(message = "正在扫描${provTag}目录：${e.name}")
                     walkDir(provider, e.fid, fullPath, visited, videos, subs)
                 }
-                MediaParser.isVideo(e.name) -> {
+                MediaParser.isVideoOrDisc(e.name) -> {
                     videos.add(withPath)
                     if (videos.size == 1 || videos.size % 5 == 0) {
                         _state.value = _state.value.copy(filesFound = videos.size)

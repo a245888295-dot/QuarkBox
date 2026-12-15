@@ -72,7 +72,9 @@ namespace QuarkBoxNative
             MetadataService meta,
             Action<MediaItem> onOpen,
             Action<MediaItem, string> onPlay,
-            double width = 176)
+            double width = 176,
+            Action<MediaItem> onRematch = null,
+            Action<MediaItem> onDelete = null)
         {
             double height = Math.Round(width * 1.5);
             var resume = GetResume(item, store);
@@ -417,6 +419,32 @@ namespace QuarkBoxNative
                 if (onOpen != null) onOpen(item);
             };
 
+            if (onRematch != null || onDelete != null)
+            {
+                var ctx = new ContextMenu();
+                var mOpen = new MenuItem { Header = "查看详情" };
+                mOpen.Click += delegate { if (onOpen != null) onOpen(item); };
+                ctx.Items.Add(mOpen);
+
+                var mPlay = new MenuItem { Header = "立即播放" };
+                mPlay.Click += delegate { if (onPlay != null) onPlay(item, resume != null ? resume.Fid : null); };
+                ctx.Items.Add(mPlay);
+
+                if (onRematch != null)
+                {
+                    var mEdit = new MenuItem { Header = "编辑片名 / 海报 / 简介" };
+                    mEdit.Click += delegate { onRematch(item); };
+                    ctx.Items.Add(mEdit);
+                }
+                if (onDelete != null)
+                {
+                    var mDel = new MenuItem { Header = "从本地片库移除" };
+                    mDel.Click += delegate { onDelete(item); };
+                    ctx.Items.Add(mDel);
+                }
+                root.ContextMenu = ctx;
+            }
+
             return root;
         }
 
@@ -706,7 +734,10 @@ namespace QuarkBoxNative
             Action<MediaItem, string> onPlay,
             Action<string> onNavigate,
             Action onPickFolder,
-            Action onScanAll)
+            Action onScanAll,
+            Action<MovieCollection> onOpenCollection = null,
+            Action<MediaItem> onRematch = null,
+            Action<MediaItem> onDelete = null)
         {
             var items = store.Library;
             if (items.Count == 0)
@@ -744,17 +775,24 @@ namespace QuarkBoxNative
             // 3. Recently added
             var recent = items.OrderByDescending(delegate(MediaItem x) { return x.AddedAt; }).Take(14).ToList();
             var rCards = new List<FrameworkElement>();
-            foreach (var it in recent) rCards.Add(CreatePosterCard(it, store, meta, onOpen, onPlay));
+            foreach (var it in recent) rCards.Add(CreatePosterCard(it, store, meta, onOpen, onPlay, 176, onRematch, onDelete));
             body.Children.Add(CreateHorizontalShelf("最近入库", "最新整理进入片库的影视", rCards, delegate { onNavigate("movies"); }));
 
-            // 4. Top movies
-            var movies = items.Where(delegate(MediaItem x) { return x.Kind == "movie"; })
-                .OrderByDescending(delegate(MediaItem x) { return x.RatingValue; }).Take(14).ToList();
-            if (movies.Count > 0)
+            // 4. Top movies (auto-grouping movie series into sleek stacked Collection cards!)
+            var moviesAll = items.Where(delegate(MediaItem x) { return x.Kind == "movie"; })
+                .OrderByDescending(delegate(MediaItem x) { return x.RatingValue; }).ToList();
+            if (moviesAll.Count > 0)
             {
+                var movieEntries = MediaParser.BuildLibraryDisplayEntries(moviesAll, onOpenCollection != null, "rating").Take(14).ToList();
                 var mCards = new List<FrameworkElement>();
-                foreach (var it in movies) mCards.Add(CreatePosterCard(it, store, meta, onOpen, onPlay));
-                body.Children.Add(CreateHorizontalShelf("高分电影", "精选高口碑电影", mCards, delegate { onNavigate("movies"); }));
+                foreach (var ent in movieEntries)
+                {
+                    if (ent.IsCollection && onOpenCollection != null)
+                        mCards.Add(CreateCollectionCard(ent.Collection, store, meta, onOpenCollection));
+                    else if (ent.Item != null)
+                        mCards.Add(CreatePosterCard(ent.Item, store, meta, onOpen, onPlay, 176, onRematch, onDelete));
+                }
+                body.Children.Add(CreateHorizontalShelf("高分电影", "精选高口碑电影 · 同系列自动归集", mCards, delegate { onNavigate("movies"); }));
             }
 
             // 5. Top TV
@@ -763,7 +801,7 @@ namespace QuarkBoxNative
             if (tvs.Count > 0)
             {
                 var tCards = new List<FrameworkElement>();
-                foreach (var it in tvs) tCards.Add(CreatePosterCard(it, store, meta, onOpen, onPlay));
+                foreach (var it in tvs) tCards.Add(CreatePosterCard(it, store, meta, onOpen, onPlay, 176, onRematch, onDelete));
                 body.Children.Add(CreateHorizontalShelf("精选剧集", "沉浸追剧，自动记忆每集进度", tCards, delegate { onNavigate("tv"); }));
             }
 
@@ -1087,6 +1125,273 @@ namespace QuarkBoxNative
             return stack;
         }
 
+        public static FrameworkElement CreateCollectionCard(
+            MovieCollection col,
+            AppStore store,
+            MetadataService meta,
+            Action<MovieCollection> onOpenCollection,
+            double width = 176)
+        {
+            double height = Math.Round(width * 1.5);
+            var cover = col.CoverItem;
+
+            var root = new StackPanel
+            {
+                Width = width,
+                Margin = new Thickness(0, 0, 18, 22),
+                Cursor = Cursors.Hand
+            };
+
+            // Stacked physical box-set deck container
+            var deckHost = new Grid
+            {
+                Width = width,
+                Height = height + 10
+            };
+
+            // Back stacked card #2
+            deckHost.Children.Add(new Border
+            {
+                Width = width - 22,
+                Height = 14,
+                VerticalAlignment = VerticalAlignment.Top,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 0),
+                CornerRadius = new CornerRadius(10, 10, 0, 0),
+                Background = new SolidColorBrush(Color.FromArgb(140, 42, 48, 66)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(80, 245, 181, 71)),
+                BorderThickness = new Thickness(1, 1, 1, 0)
+            });
+
+            // Back stacked card #1
+            deckHost.Children.Add(new Border
+            {
+                Width = width - 10,
+                Height = 14,
+                VerticalAlignment = VerticalAlignment.Top,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 5, 0, 0),
+                CornerRadius = new CornerRadius(11, 11, 0, 0),
+                Background = new SolidColorBrush(Color.FromArgb(195, 29, 34, 51)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(120, 245, 181, 71)),
+                BorderThickness = new Thickness(1, 1, 1, 0)
+            });
+
+            var artBorder = new Border
+            {
+                Width = width,
+                Height = height,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                CornerRadius = new CornerRadius(13),
+                Background = ImageCache.FallbackPosterBrush(col.Title),
+                BorderBrush = CinemaTheme.AccentBorderBrush,
+                BorderThickness = new Thickness(1.2),
+                ClipToBounds = true
+            };
+
+            var artGrid = new Grid
+            {
+                Clip = new RectangleGeometry(new Rect(0, 0, width, height), 12, 12)
+            };
+
+            var imgScale = new ScaleTransform(1.0, 1.0);
+            var img = new Image
+            {
+                Stretch = Stretch.UniformToFill,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = imgScale
+            };
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+            if (cover != null) ImageCache.LoadCoverInto(img, cover, store, meta, 340);
+            artGrid.Children.Add(img);
+
+            artGrid.Children.Add(new Border
+            {
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Height = 76,
+                IsHitTestVisible = false,
+                Background = new LinearGradientBrush(Color.FromArgb(0, 9, 10, 15), Color.FromArgb(220, 9, 10, 15), 90)
+            });
+
+            // Top-left glowing Amber Collection Badge
+            artGrid.Children.Add(new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(8),
+                CornerRadius = new CornerRadius(6),
+                Background = CinemaTheme.AccentBrush,
+                Padding = new Thickness(7, 2.5, 7, 2.5),
+                Child = new TextBlock
+                {
+                    Text = "合集 · " + col.Items.Count + " 部",
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.ExtraBold,
+                    Foreground = CinemaTheme.DarkTextBrush
+                }
+            });
+
+            if (col.BestRating > 0.1)
+            {
+                artGrid.Children.Add(new Border
+                {
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(8),
+                    CornerRadius = new CornerRadius(6),
+                    Background = new SolidColorBrush(Color.FromArgb(196, 9, 10, 15)),
+                    BorderBrush = CinemaTheme.AccentBorderBrush,
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(6, 2, 6, 2),
+                    Child = new TextBlock
+                    {
+                        Text = "★ " + col.BestRating.ToString("0.0"),
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.Bold,
+                        Foreground = CinemaTheme.Accent2Brush
+                    }
+                });
+            }
+
+            artBorder.Child = artGrid;
+            deckHost.Children.Add(artBorder);
+
+            var cardTx = new TranslateTransform(0, 0);
+            var cardScale = new ScaleTransform(1.0, 1.0);
+            var tg = new TransformGroup();
+            tg.Children.Add(cardScale);
+            tg.Children.Add(cardTx);
+            root.RenderTransformOrigin = new Point(0.5, 0.5);
+            root.RenderTransform = tg;
+
+            var titleTb = new TextBlock
+            {
+                Text = col.Title,
+                FontSize = 14,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.TextBrush,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(2, 10, 2, 2)
+            };
+            var subTb = new TextBlock
+            {
+                Text = col.YearSpan,
+                FontSize = 12,
+                Foreground = CinemaTheme.Accent2Brush,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(2, 0, 2, 0)
+            };
+
+            root.Children.Add(deckHost);
+            root.Children.Add(titleTb);
+            root.Children.Add(subTb);
+
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            root.MouseEnter += delegate
+            {
+                artBorder.BorderBrush = CinemaTheme.Accent2Brush;
+                cardTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-6.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
+                cardScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.025, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
+                cardScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.025, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
+                imgScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.06, TimeSpan.FromMilliseconds(280)) { EasingFunction = ease });
+                imgScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.06, TimeSpan.FromMilliseconds(280)) { EasingFunction = ease });
+            };
+            root.MouseLeave += delegate
+            {
+                artBorder.BorderBrush = CinemaTheme.AccentBorderBrush;
+                cardTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
+                cardScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
+                cardScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
+                imgScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(260)) { EasingFunction = ease });
+                imgScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(260)) { EasingFunction = ease });
+            };
+            root.MouseLeftButtonUp += delegate
+            {
+                if (onOpenCollection != null) onOpenCollection(col);
+            };
+            return root;
+        }
+
+        public static FrameworkElement BuildCollectionView(
+            MovieCollection col,
+            AppStore store,
+            MetadataService meta,
+            Action onBack,
+            Action<MediaItem> onOpen,
+            Action<MediaItem, string> onPlay,
+            Action<MediaItem> onRematch = null,
+            Action<MediaItem> onDelete = null)
+        {
+            if (col == null) return new Grid();
+            var root = new Grid();
+
+            var bgImg = new Image
+            {
+                Height = 420,
+                VerticalAlignment = VerticalAlignment.Top,
+                Stretch = Stretch.UniformToFill,
+                Opacity = 0.36,
+                Effect = new BlurEffect { Radius = 42, KernelType = KernelType.Gaussian }
+            };
+            if (col.CoverItem != null) ImageCache.LoadCoverInto(bgImg, col.CoverItem, store, meta, 500);
+            root.Children.Add(bgImg);
+            root.Children.Add(new Border
+            {
+                Height = 440,
+                VerticalAlignment = VerticalAlignment.Top,
+                IsHitTestVisible = false,
+                Background = new LinearGradientBrush(
+                    new GradientStopCollection
+                    {
+                        new GradientStop(Color.FromArgb(80, 9, 10, 15), 0),
+                        new GradientStop(Color.FromArgb(255, 9, 10, 15), 1)
+                    }, 90)
+            });
+
+            var content = new StackPanel { MaxWidth = 1420, Margin = new Thickness(44, 92, 44, 60) };
+
+            var topRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 22) };
+            var backBtn = CinemaTheme.CreateGlassButton("返回片库", "back", 36, 13.5);
+            backBtn.Click += delegate { if (onBack != null) onBack(); };
+            topRow.Children.Add(backBtn);
+            content.Children.Add(topRow);
+
+            var header = new StackPanel { Margin = new Thickness(0, 0, 0, 26) };
+            var pillRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
+            pillRow.Children.Add(MakePill("电影系列合集", CinemaTheme.AccentSoftBrush, CinemaTheme.AccentBorderBrush, CinemaTheme.Accent2Brush));
+            pillRow.Children.Add(MakePill(col.YearSpan, CinemaTheme.GlassLightBrush, CinemaTheme.LineBrush, CinemaTheme.TextBrush));
+            if (col.BestRating > 0.1)
+                pillRow.Children.Add(MakePill("最高 ★ " + col.BestRating.ToString("0.0"), CinemaTheme.GlassLightBrush, CinemaTheme.AccentBorderBrush, CinemaTheme.Accent2Brush));
+            header.Children.Add(pillRow);
+
+            header.Children.Add(new TextBlock
+            {
+                Text = col.Title,
+                FontSize = 34,
+                FontWeight = FontWeights.ExtraBold,
+                Foreground = CinemaTheme.TextBrush
+            });
+
+            if (col.Items.Count > 0)
+            {
+                var firstMovie = col.Items[0];
+                var playFirst = CinemaTheme.CreateIvoryButton("从第 1 部开始播放：" + firstMovie.DisplayTitle, "play", 42, 14);
+                playFirst.HorizontalAlignment = HorizontalAlignment.Left;
+                playFirst.Margin = new Thickness(0, 16, 0, 0);
+                playFirst.Click += delegate { if (onPlay != null) onPlay(firstMovie, null); };
+                header.Children.Add(playFirst);
+            }
+            content.Children.Add(header);
+
+            var grid = new WrapPanel();
+            foreach (var it in col.Items)
+                grid.Children.Add(CreatePosterCard(it, store, meta, onOpen, onPlay, 176, onRematch, onDelete));
+            content.Children.Add(grid);
+
+            root.Children.Add(content);
+            return root;
+        }
+
         /* =================================================================
            LibraryView — Movies / TV / Search with Dynamic Genre Filter
            ================================================================= */
@@ -1100,7 +1405,10 @@ namespace QuarkBoxNative
             Action<MediaItem, string> onPlay,
             Action onClearSearch,
             Action onPickFolder,
-            Action onScanAll)
+            Action onScanAll,
+            Action<MovieCollection> onOpenCollection = null,
+            Action<MediaItem> onRematch = null,
+            Action<MediaItem> onDelete = null)
         {
             if (store.Library.Count == 0)
                 return BuildEmptyLibrary(scanning, onPickFolder, onScanAll);
@@ -1108,6 +1416,7 @@ namespace QuarkBoxNative
             string curFilter = string.IsNullOrEmpty(kind) ? "all" : kind;
             string curGenre = "all";
             string curSort = "recent";
+            bool groupCollections = string.IsNullOrWhiteSpace(searchQuery) && onOpenCollection != null;
 
             var root = new StackPanel { MaxWidth = 1420, Margin = new Thickness(44, 96, 44, 60) };
 
@@ -1222,8 +1531,30 @@ namespace QuarkBoxNative
                     }
                 }
 
-                // Sort buttons
+                // Sort buttons + Series Collection toggle
                 sortBar.Children.Clear();
+                if (onOpenCollection != null && curFilter != "tv" && string.IsNullOrWhiteSpace(searchQuery))
+                {
+                    var colToggle = new Button
+                    {
+                        Content = new TextBlock
+                        {
+                            Text = groupCollections ? "合集视图：开" : "合集视图：关",
+                            FontSize = 12.5,
+                            FontWeight = groupCollections ? FontWeights.Bold : FontWeights.Normal,
+                            Foreground = groupCollections ? CinemaTheme.Accent2Brush : CinemaTheme.MutedBrush
+                        },
+                        Background = groupCollections ? CinemaTheme.AccentSoftBrush : new SolidColorBrush(Color.FromArgb(14, 255, 255, 255)),
+                        BorderBrush = groupCollections ? CinemaTheme.AccentBorderBrush : CinemaTheme.LineBrush,
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(12, 5, 12, 5),
+                        Margin = new Thickness(0, 0, 10, 0),
+                        Cursor = Cursors.Hand,
+                        Template = CinemaTheme.RoundedButtonTemplate(14)
+                    };
+                    colToggle.Click += delegate { groupCollections = !groupCollections; rebuild(); };
+                    sortBar.Children.Add(colToggle);
+                }
                 string[][] sorts = { new[] { "recent", "最近入库" }, new[] { "rating", "高分" }, new[] { "year", "年份" }, new[] { "title", "片名" } };
                 foreach (var sp in sorts)
                 {
@@ -1266,9 +1597,14 @@ namespace QuarkBoxNative
 
                 if (string.IsNullOrEmpty(searchQuery))
                     hTitle.Text = curFilter == "tv" ? "剧集" : (curFilter == "movie" ? "电影" : "全部片库");
-                hSub.Text = "共 " + filtered.Count + " 部作品";
+
+                var displayEntries = MediaParser.BuildLibraryDisplayEntries(filtered, groupCollections && curFilter != "tv", curSort);
+                int colCount = displayEntries.Count(delegate(LibraryDisplayEntry e) { return e.IsCollection; });
+                hSub.Text = colCount > 0
+                    ? ("共 " + filtered.Count + " 部作品 · 已归集 " + colCount + " 个系列合集")
+                    : ("共 " + filtered.Count + " 部作品");
                 gridPanel.Children.Clear();
-                if (filtered.Count == 0)
+                if (displayEntries.Count == 0)
                 {
                     gridPanel.Children.Add(new TextBlock
                     {
@@ -1279,8 +1615,13 @@ namespace QuarkBoxNative
                     });
                     return;
                 }
-                foreach (var it in filtered)
-                    gridPanel.Children.Add(CreatePosterCard(it, store, meta, onOpen, onPlay));
+                foreach (var ent in displayEntries)
+                {
+                    if (ent.IsCollection && onOpenCollection != null)
+                        gridPanel.Children.Add(CreateCollectionCard(ent.Collection, store, meta, onOpenCollection));
+                    else if (ent.Item != null)
+                        gridPanel.Children.Add(CreatePosterCard(ent.Item, store, meta, onOpen, onPlay, 176, onRematch, onDelete));
+                }
             };
 
             rebuild();
@@ -1297,7 +1638,10 @@ namespace QuarkBoxNative
             Action onBack,
             Action<MediaItem, string> onPlay,
             Action<MediaItem> onRematch,
-            Action<MediaItem> onRefreshMeta)
+            Action<MediaItem> onRefreshMeta,
+            Action<MediaItem, string> onPlayExternal = null,
+            Action<MediaItem> onDelete = null,
+            Action<MediaItem, MediaFile> onInspectFile = null)
         {
             if (item == null) return new Grid();
             var resume = GetResume(item, store);
@@ -1459,6 +1803,22 @@ namespace QuarkBoxNative
             refreshBtn.Click += delegate { if (onRefreshMeta != null) onRefreshMeta(item); };
             actions.Children.Add(refreshBtn);
 
+            if (onPlayExternal != null)
+            {
+                var extBtn = CinemaTheme.CreateGlassButton("外部播放器 (PotPlayer)", "play", 46, 13.5);
+                extBtn.Margin = new Thickness(10, 0, 0, 0);
+                extBtn.Click += delegate { onPlayExternal(item, resume != null ? resume.Fid : null); };
+                actions.Children.Add(extBtn);
+            }
+
+            if (onDelete != null)
+            {
+                var delBtn = CinemaTheme.CreateGlassButton("从片库移除", "close", 46, 13.5, true);
+                delBtn.Margin = new Thickness(10, 0, 0, 0);
+                delBtn.Click += delegate { onDelete(item); };
+                actions.Children.Add(delBtn);
+            }
+
             info.Children.Add(actions);
             Grid.SetColumn(info, 2);
             heroGrid.Children.Add(info);
@@ -1467,11 +1827,11 @@ namespace QuarkBoxNative
             // Episodes or file variants
             if (item.Kind == "tv")
             {
-                container.Children.Add(BuildEpisodeSection(item, store, onPlay));
+                container.Children.Add(BuildEpisodeSection(item, store, onPlay, onPlayExternal, onInspectFile));
             }
-            else if (item.Files.Count > 1)
+            else if (item.Files.Count >= 1)
             {
-                container.Children.Add(BuildVariantsSection(item, onPlay));
+                container.Children.Add(BuildVariantsSection(item, onPlay, onPlayExternal, onInspectFile));
             }
 
             root.Children.Add(container);
@@ -1490,7 +1850,12 @@ namespace QuarkBoxNative
             return g;
         }
 
-        private static FrameworkElement BuildEpisodeSection(MediaItem item, AppStore store, Action<MediaItem, string> onPlay)
+        private static FrameworkElement BuildEpisodeSection(
+            MediaItem item,
+            AppStore store,
+            Action<MediaItem, string> onPlay,
+            Action<MediaItem, string> onPlayExternal = null,
+            Action<MediaItem, MediaFile> onInspectFile = null)
         {
             var seasons = item.Files.Select(delegate(MediaFile f) { return f.Season ?? item.Season ?? 1; }).Distinct().OrderBy(delegate(int s) { return s; }).ToList();
             int curSeason = seasons.Count > 0 ? seasons[0] : 1;
@@ -1688,6 +2053,20 @@ namespace QuarkBoxNative
                         epTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
                     };
                     btn.Click += delegate { if (onPlay != null) onPlay(item, lep.Fid); };
+                    var epCtx = new ContextMenu();
+                    var mEpInfo = new MenuItem { Header = "查看完整文件名与路径" };
+                    mEpInfo.Click += delegate { if (onInspectFile != null) onInspectFile(item, lep); };
+                    epCtx.Items.Add(mEpInfo);
+                    var mEpCopy = new MenuItem { Header = "复制文件名" };
+                    mEpCopy.Click += delegate { try { Clipboard.SetText(lep.Name ?? ""); } catch { } };
+                    epCtx.Items.Add(mEpCopy);
+                    if (onPlayExternal != null)
+                    {
+                        var mEpExt = new MenuItem { Header = "外部播放器播放" };
+                        mEpExt.Click += delegate { onPlayExternal(item, lep.Fid); };
+                        epCtx.Items.Add(mEpExt);
+                    }
+                    btn.ContextMenu = epCtx;
                     grid.Children.Add(btn);
                 }
             };
@@ -1697,7 +2076,11 @@ namespace QuarkBoxNative
             return card;
         }
 
-        private static FrameworkElement BuildVariantsSection(MediaItem item, Action<MediaItem, string> onPlay)
+        private static FrameworkElement BuildVariantsSection(
+            MediaItem item,
+            Action<MediaItem, string> onPlay,
+            Action<MediaItem, string> onPlayExternal = null,
+            Action<MediaItem, MediaFile> onInspectFile = null)
         {
             var card = new Border
             {
@@ -1759,7 +2142,7 @@ namespace QuarkBoxNative
                         Foreground = is115File ? new SolidColorBrush(Color.FromRgb(147, 197, 253)) : CinemaTheme.Accent2Brush
                     }
                 });
-                nameRow.Children.Add(new TextBlock { Text = lf.Name, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.TextBrush, TextTrimming = TextTrimming.CharacterEllipsis });
+                nameRow.Children.Add(new TextBlock { Text = lf.Name, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.TextBrush, TextTrimming = TextTrimming.CharacterEllipsis, ToolTip = lf.Name });
                 tx.Children.Add(nameRow);
 
                 string meta = string.Join(" · ", new[]
@@ -1773,10 +2156,24 @@ namespace QuarkBoxNative
                 Grid.SetColumn(tx, 1);
                 row.Children.Add(tx);
 
+                var rowRight = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                if (onInspectFile != null)
+                {
+                    var infoBtn = CinemaTheme.CreateIconButton("info", 30, 15, CinemaTheme.MutedBrush);
+                    infoBtn.ToolTip = "查看完整文件名与云端路径";
+                    infoBtn.Click += delegate(object s, RoutedEventArgs e)
+                    {
+                        e.Handled = true;
+                        onInspectFile(item, lf);
+                    };
+                    rowRight.Children.Add(infoBtn);
+                }
                 var playIc = CinemaTheme.MakeIcon("play", 16, CinemaTheme.AccentBrush);
-                playIc.Margin = new Thickness(12, 0, 4, 0);
-                Grid.SetColumn(playIc, 2);
-                row.Children.Add(playIc);
+                playIc.Margin = new Thickness(10, 0, 4, 0);
+                playIc.VerticalAlignment = VerticalAlignment.Center;
+                rowRight.Children.Add(playIc);
+                Grid.SetColumn(rowRight, 2);
+                row.Children.Add(rowRight);
 
                 var varTx = new TranslateTransform(0, 0);
                 var btn = new Button
@@ -1788,6 +2185,7 @@ namespace QuarkBoxNative
                     Background = new SolidColorBrush(Color.FromArgb(12, 255, 255, 255)),
                     BorderBrush = CinemaTheme.LineBrush,
                     BorderThickness = new Thickness(1),
+                    ToolTip = lf.Name,
                     Cursor = Cursors.Hand,
                     RenderTransform = varTx,
                     Template = CinemaTheme.RoundedButtonTemplate(12)
@@ -1805,6 +2203,20 @@ namespace QuarkBoxNative
                     varTx.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
                 };
                 btn.Click += delegate { if (onPlay != null) onPlay(item, lf.Fid); };
+                var varCtx = new ContextMenu();
+                var mVInfo = new MenuItem { Header = "查看完整文件名与路径" };
+                mVInfo.Click += delegate { if (onInspectFile != null) onInspectFile(item, lf); };
+                varCtx.Items.Add(mVInfo);
+                var mVCopy = new MenuItem { Header = "复制文件名" };
+                mVCopy.Click += delegate { try { Clipboard.SetText(lf.Name ?? ""); } catch { } };
+                varCtx.Items.Add(mVCopy);
+                if (onPlayExternal != null)
+                {
+                    var mVExt = new MenuItem { Header = "外部播放器播放" };
+                    mVExt.Click += delegate { onPlayExternal(item, lf.Fid); };
+                    varCtx.Items.Add(mVExt);
+                }
+                btn.ContextMenu = varCtx;
                 stack.Children.Add(btn);
             }
             card.Child = stack;
@@ -1833,7 +2245,17 @@ namespace QuarkBoxNative
             Action onDisconnect115 = null,
             Action onAddRoot115 = null,
             Action<bool> onTogglePreferOrig = null,
-            Action onConnectQuark = null)
+            Action onConnectQuark = null,
+            UpdateInfo pendingUpdate = null,
+            Action<bool, string, string, string> onSaveTmdb = null,
+            Action<string, string, Action<bool, string>> onTestTmdb = null,
+            Action<string> onSaveExternalPlayer = null,
+            Action onPickExternalPlayer = null,
+            Action onShowLanSync = null,
+            Action onExportSyncJson = null,
+            Action onImportSyncJson = null,
+            Action<bool> onToggleAutoCloudSync = null,
+            Action onCloudSyncNow = null)
         {
             var root = new StackPanel { MaxWidth = 980, Margin = new Thickness(44, 96, 44, 60) };
             root.Children.Add(new TextBlock { Text = "设置", FontSize = 30, FontWeight = FontWeights.ExtraBold, Foreground = CinemaTheme.TextBrush });
@@ -2161,6 +2583,190 @@ namespace QuarkBoxNative
 
             root.Children.Add(scanCard);
 
+            /* ---- Card 3.5: TMDB CN Optimizer ---- */
+            var tmdbCard = MakeSettingsCard("search", "TMDB CN 优化刮削器（免 Host 国内直连）", null, null);
+            tmdbCard.Margin = new Thickness(0, 18, 0, 0);
+            var tmdbStack = (StackPanel)tmdbCard.Child;
+            var tmdbChk = new CheckBox
+            {
+                Content = new TextBlock { Text = "优先使用 TMDB CN 中文刮削（支持 4x 并发与电影系列自动归集；留空 Key 自动回退豆瓣/猫眼）", FontSize = 13, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(4, 0, 0, 0), TextWrapping = TextWrapping.Wrap },
+                IsChecked = store.Config.PreferTmdbScraper,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            tmdbStack.Children.Add(tmdbChk);
+            var tmdbKeyBox = new TextBox
+            {
+                Text = store.Config.TmdbApiKey ?? "",
+                Height = 36,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Background = CinemaTheme.BgBrush,
+                Foreground = CinemaTheme.TextBrush,
+                CaretBrush = CinemaTheme.AccentBrush,
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 0, 10, 0),
+                FontSize = 13,
+                ToolTip = "填写 TMDB v3 API Key 或 v4 Read Access Token",
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            InputMethod.SetIsInputMethodEnabled(tmdbKeyBox, false);
+            tmdbStack.Children.Add(tmdbKeyBox);
+            var tmdbUrls = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            tmdbUrls.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            tmdbUrls.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            tmdbUrls.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var tmdbApiBox = new TextBox
+            {
+                Text = string.IsNullOrEmpty(store.Config.TmdbApiBase) ? "https://api.tmdb.org/3" : store.Config.TmdbApiBase,
+                Height = 34,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Background = CinemaTheme.BgBrush,
+                Foreground = CinemaTheme.TextBrush,
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 0, 10, 0),
+                FontSize = 12.5,
+                ToolTip = "TMDB API Base（默认 https://api.tmdb.org/3）"
+            };
+            var tmdbImgBox = new TextBox
+            {
+                Text = string.IsNullOrEmpty(store.Config.TmdbImageBase) ? "https://image.tmdb.org/t/p/w500" : store.Config.TmdbImageBase,
+                Height = 34,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Background = CinemaTheme.BgBrush,
+                Foreground = CinemaTheme.TextBrush,
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 0, 10, 0),
+                FontSize = 12.5,
+                ToolTip = "TMDB 图片 CDN（默认 https://image.tmdb.org/t/p/w500）"
+            };
+            InputMethod.SetIsInputMethodEnabled(tmdbApiBox, false);
+            InputMethod.SetIsInputMethodEnabled(tmdbImgBox, false);
+            Grid.SetColumn(tmdbApiBox, 0);
+            Grid.SetColumn(tmdbImgBox, 2);
+            tmdbUrls.Children.Add(tmdbApiBox);
+            tmdbUrls.Children.Add(tmdbImgBox);
+            tmdbStack.Children.Add(tmdbUrls);
+            var tmdbMsgTb = new TextBlock { Text = "", FontSize = 12.5, Foreground = CinemaTheme.Accent2Brush, Margin = new Thickness(0, 0, 0, 8), Visibility = Visibility.Collapsed };
+            tmdbStack.Children.Add(tmdbMsgTb);
+            var tmdbBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            var tmdbSaveBtn = CinemaTheme.CreateIvoryButton("保存 TMDB 配置", "check", 36, 13);
+            tmdbSaveBtn.Click += delegate
+            {
+                if (onSaveTmdb != null) onSaveTmdb(tmdbChk.IsChecked == true, tmdbKeyBox.Text.Trim(), tmdbApiBox.Text.Trim(), tmdbImgBox.Text.Trim());
+                tmdbMsgTb.Text = "已保存 TMDB CN 配置";
+                tmdbMsgTb.Foreground = CinemaTheme.GreenBrush;
+                tmdbMsgTb.Visibility = Visibility.Visible;
+            };
+            tmdbBtns.Children.Add(tmdbSaveBtn);
+            var tmdbTestBtn = CinemaTheme.CreateGlassButton("测试连通性", "refresh", 36, 13);
+            tmdbTestBtn.Margin = new Thickness(10, 0, 0, 0);
+            tmdbTestBtn.Click += delegate
+            {
+                tmdbMsgTb.Text = "正在测试 TMDB 连通性…";
+                tmdbMsgTb.Foreground = CinemaTheme.Accent2Brush;
+                tmdbMsgTb.Visibility = Visibility.Visible;
+                if (onTestTmdb != null)
+                {
+                    onTestTmdb(tmdbKeyBox.Text.Trim(), tmdbApiBox.Text.Trim(), delegate(bool ok, string msg)
+                    {
+                        tmdbMsgTb.Text = msg;
+                        tmdbMsgTb.Foreground = ok ? CinemaTheme.GreenBrush : CinemaTheme.DangerBrush;
+                        tmdbMsgTb.Visibility = Visibility.Visible;
+                    });
+                }
+            };
+            tmdbBtns.Children.Add(tmdbTestBtn);
+            tmdbStack.Children.Add(tmdbBtns);
+            root.Children.Add(tmdbCard);
+
+            /* ---- Card 3.6: External Player (PotPlayer / VLC / mpv) & Cross-Device LAN Sync ---- */
+            var extraGrid = new Grid { Margin = new Thickness(0, 18, 0, 0) };
+            extraGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            extraGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(18) });
+            extraGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var extCard = MakeSettingsCard("play", "外部播放器（PotPlayer / VLC / mpv）", null, null);
+            var extStack = (StackPanel)extCard.Child;
+            var detectedList = ExternalPlayerService.DetectInstalledPlayers();
+            string detectedDesc = detectedList.Count > 0
+                ? ("已自动检测到：" + string.Join("、", detectedList.Select(delegate(ExternalPlayerOption o) { return o.Name; }).ToArray()))
+                : "未自动检测到 PotPlayer/VLC/mpv，可手动指定 EXE 路径";
+            extStack.Children.Add(new TextBlock { Text = detectedDesc, FontSize = 12.5, Foreground = CinemaTheme.MutedBrush, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) });
+            var extPathBox = new TextBox
+            {
+                Text = store.Config.ExternalPlayerPath ?? "",
+                IsReadOnly = true,
+                Height = 34,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Background = CinemaTheme.BgBrush,
+                Foreground = CinemaTheme.TextBrush,
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 0, 10, 0),
+                FontSize = 12,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            InputMethod.SetIsInputMethodEnabled(extPathBox, false);
+            extStack.Children.Add(extPathBox);
+            var extBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            var pickExtBtn = CinemaTheme.CreateIvoryButton("选择播放器 EXE", "folder", 34, 12.5);
+            pickExtBtn.Click += delegate { if (onPickExternalPlayer != null) onPickExternalPlayer(); };
+            var resetExtBtn = CinemaTheme.CreateGlassButton("自动检测", null, 34, 12.5);
+            resetExtBtn.Margin = new Thickness(8, 0, 0, 0);
+            resetExtBtn.Click += delegate { if (onSaveExternalPlayer != null) onSaveExternalPlayer(""); };
+            extBtns.Children.Add(pickExtBtn);
+            extBtns.Children.Add(resetExtBtn);
+            extStack.Children.Add(extBtns);
+            Grid.SetColumn(extCard, 0);
+            extraGrid.Children.Add(extCard);
+
+            var syncCard = MakeSettingsCard("cloud", "跨端账号互通与局域网同步", null, null);
+            var syncStack = (StackPanel)syncCard.Child;
+            syncStack.Children.Add(new TextBlock
+            {
+                Text = "登录同一夸克账号后自动跨端同步片库、手动海报匹配与观看进度（存入网盘 QuarkBox同步 目录，严格不含任何 Cookie / Key）。",
+                FontSize = 12.5,
+                Foreground = CinemaTheme.MutedBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 10)
+            });
+            var autoCloudChk = new CheckBox
+            {
+                Content = "账号云端自动互通（启动/登录后拉取，刮削/修改后上传）",
+                IsChecked = store.Config.AutoCloudSync,
+                Foreground = CinemaTheme.TextBrush,
+                FontSize = 12.5,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            autoCloudChk.Checked += delegate { if (onToggleAutoCloudSync != null) onToggleAutoCloudSync(true); };
+            autoCloudChk.Unchecked += delegate { if (onToggleAutoCloudSync != null) onToggleAutoCloudSync(false); };
+            syncStack.Children.Add(autoCloudChk);
+
+            var syncBtns = new WrapPanel();
+            var cloudNowBtn = CinemaTheme.CreateIvoryButton("立即云端同步", "cloud", 34, 12.5);
+            cloudNowBtn.Margin = new Thickness(0, 0, 8, 8);
+            cloudNowBtn.Click += delegate { if (onCloudSyncNow != null) onCloudSyncNow(); };
+            var lanSyncBtn = CinemaTheme.CreateGlassButton("局域网扫码同步", "scan", 34, 12.5);
+            lanSyncBtn.Margin = new Thickness(0, 0, 8, 8);
+            lanSyncBtn.Click += delegate { if (onShowLanSync != null) onShowLanSync(); };
+            var expSyncBtn = CinemaTheme.CreateGlassButton("导出 JSON", null, 34, 12.5);
+            expSyncBtn.Margin = new Thickness(0, 0, 8, 8);
+            expSyncBtn.Click += delegate { if (onExportSyncJson != null) onExportSyncJson(); };
+            var impSyncBtn = CinemaTheme.CreateGlassButton("导入 JSON", null, 34, 12.5);
+            impSyncBtn.Margin = new Thickness(0, 0, 0, 8);
+            impSyncBtn.Click += delegate { if (onImportSyncJson != null) onImportSyncJson(); };
+            syncBtns.Children.Add(cloudNowBtn);
+            syncBtns.Children.Add(lanSyncBtn);
+            syncBtns.Children.Add(expSyncBtn);
+            syncBtns.Children.Add(impSyncBtn);
+            syncStack.Children.Add(syncBtns);
+            Grid.SetColumn(syncCard, 2);
+            extraGrid.Children.Add(syncCard);
+
+            root.Children.Add(extraGrid);
+
             /* ---- Card 4: Software Version & Auto Update ---- */
             var updCard = MakeSettingsCard("refresh", "软件版本与更新", null, null);
             updCard.Margin = new Thickness(0, 18, 0, 0);
@@ -2171,6 +2777,7 @@ namespace QuarkBoxNative
             updRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var updInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            bool hasPendingUpd = pendingUpdate != null && pendingUpdate.HasUpdate;
             updInfo.Children.Add(new TextBlock
             {
                 Text = "QuarkBox Native v" + UpdateService.CurrentVersion + "（Windows x64 原生版）",
@@ -2180,16 +2787,18 @@ namespace QuarkBoxNative
             });
             updInfo.Children.Add(new TextBlock
             {
-                Text = "从 GitHub Releases 自动检查最新版本，确认后一键下载校验并保留片库数据升级。",
+                Text = hasPendingUpd
+                    ? ("发现新版本 v" + pendingUpdate.LatestVersion + "（" + (string.IsNullOrEmpty(pendingUpdate.AssetName) ? "GitHub Release" : pendingUpdate.AssetName) + "），点击右侧按钮即可一键无损升级。")
+                    : "从 GitHub Releases 自动检查最新版本，确认后一键下载校验并保留片库数据升级。",
                 FontSize = 12.5,
-                Foreground = CinemaTheme.MutedBrush,
+                Foreground = hasPendingUpd ? CinemaTheme.Accent2Brush : CinemaTheme.MutedBrush,
                 Margin = new Thickness(0, 4, 16, 0),
                 TextWrapping = TextWrapping.Wrap
             });
             Grid.SetColumn(updInfo, 0);
             updRow.Children.Add(updInfo);
 
-            var checkUpdBtn = CinemaTheme.CreateIvoryButton("检查更新", "refresh", 38, 13.5);
+            var checkUpdBtn = CinemaTheme.CreateIvoryButton(hasPendingUpd ? ("立即更新 v" + pendingUpdate.LatestVersion) : "检查更新", "refresh", 38, 13.5);
             checkUpdBtn.VerticalAlignment = VerticalAlignment.Center;
             checkUpdBtn.Click += delegate { if (onCheckUpdate != null) onCheckUpdate(); };
             Grid.SetColumn(checkUpdBtn, 1);

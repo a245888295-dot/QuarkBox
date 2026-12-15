@@ -1,8 +1,11 @@
 package com.quarkbox.app.ui.screens
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.view.View
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -25,6 +28,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -65,6 +69,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -75,11 +82,21 @@ import com.quarkbox.app.data.Qr115SessionInfo
 import com.quarkbox.app.data.QrSessionInfo
 import com.quarkbox.app.data.QuarkClient
 import com.quarkbox.app.ui.components.QrCodeImage
+import com.quarkbox.app.ui.components.tvFocusHighlight
 import com.quarkbox.app.ui.theme.AdaptiveLayout
 import com.quarkbox.app.ui.theme.ObsidianColors
 import com.quarkbox.app.ui.theme.ScreenSizeClass
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+internal fun hideSoftKeyboard(view: View?, clearViewFocus: Boolean = false) {
+    if (view == null) return
+    if (clearViewFocus) {
+        runCatching { view.clearFocus() }
+    }
+    val imm = view.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+    imm?.hideSoftInputFromWindow(view.windowToken, 0)
+}
 
 /**
  * Dual-Cloud Android Login Dialog (Quark Cloud Drive + 115 Cloud Drive):
@@ -98,9 +115,19 @@ fun QuarkLoginDialog(
     // On TV / Projector / Tablet default straight to QR Scan login so no TV remote typing is needed!
     val defaultTab = if (adaptive.isTv || adaptive.sizeClass != ScreenSizeClass.COMPACT) 1 else 0
     var selectedTab by remember { mutableIntStateOf(defaultTab) }
+    val dialogView = LocalView.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    fun closeWithImeHide() {
+        if (!adaptive.isTv) focusManager.clearFocus()
+        keyboardController?.hide()
+        hideSoftKeyboard(dialogView, clearViewFocus = false)
+        onDismiss()
+    }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { closeWithImeHide() },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
@@ -134,7 +161,10 @@ fun QuarkLoginDialog(
                             style = MaterialTheme.typography.labelMedium
                         )
                     }
-                    IconButton(onClick = onDismiss) {
+                    IconButton(
+                        onClick = { closeWithImeHide() },
+                        modifier = Modifier.tvFocusHighlight(CircleShape)
+                    ) {
                         Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = ObsidianColors.TextSecondary)
                     }
                 }
@@ -148,8 +178,14 @@ fun QuarkLoginDialog(
                 ) {
                     FilterChip(
                         selected = provider == "quark",
-                        onClick = { provider = "quark" },
+                        onClick = {
+                            if (!adaptive.isTv) focusManager.clearFocus()
+                            keyboardController?.hide()
+                            hideSoftKeyboard(dialogView, clearViewFocus = false)
+                            provider = "quark"
+                        },
                         label = { Text("夸克网盘", fontWeight = FontWeight.Bold) },
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = ObsidianColors.AmberDim,
                             selectedLabelColor = ObsidianColors.AmberBright,
@@ -159,8 +195,14 @@ fun QuarkLoginDialog(
                     )
                     FilterChip(
                         selected = provider == "115",
-                        onClick = { provider = "115" },
+                        onClick = {
+                            if (!adaptive.isTv) focusManager.clearFocus()
+                            keyboardController?.hide()
+                            hideSoftKeyboard(dialogView, clearViewFocus = false)
+                            provider = "115"
+                        },
                         label = { Text("115 网盘", fontWeight = FontWeight.Bold) },
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = ObsidianColors.AmberDim,
                             selectedLabelColor = ObsidianColors.AmberBright,
@@ -183,19 +225,37 @@ fun QuarkLoginDialog(
                 ) {
                     Tab(
                         selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
+                        onClick = {
+                            if (!adaptive.isTv) focusManager.clearFocus()
+                            keyboardController?.hide()
+                            hideSoftKeyboard(dialogView, clearViewFocus = false)
+                            selectedTab = 0
+                        },
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(6.dp)),
                         text = { Text("网页登录", fontWeight = FontWeight.Medium) },
                         icon = { Icon(Icons.Rounded.Language, null, modifier = Modifier.size(18.dp)) }
                     )
                     Tab(
                         selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
+                        onClick = {
+                            if (!adaptive.isTv) focusManager.clearFocus()
+                            keyboardController?.hide()
+                            hideSoftKeyboard(dialogView, clearViewFocus = false)
+                            selectedTab = 1
+                        },
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(6.dp)),
                         text = { Text("扫码登录", fontWeight = FontWeight.Medium) },
                         icon = { Icon(Icons.Rounded.QrCode2, null, modifier = Modifier.size(18.dp)) }
                     )
                     Tab(
                         selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
+                        onClick = {
+                            if (!adaptive.isTv) focusManager.clearFocus()
+                            keyboardController?.hide()
+                            hideSoftKeyboard(dialogView, clearViewFocus = false)
+                            selectedTab = 2
+                        },
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(6.dp)),
                         text = { Text("Cookie", fontWeight = FontWeight.Medium) },
                         icon = { Icon(Icons.Rounded.Key, null, modifier = Modifier.size(18.dp)) }
                     )
@@ -283,6 +343,7 @@ private fun WebLoginTab(
 
     DisposableEffect(Unit) {
         onDispose {
+            hideSoftKeyboard(webViewRef, clearViewFocus = true)
             webViewRef?.destroy()
         }
     }
@@ -313,7 +374,8 @@ private fun WebLoginTab(
                 onClick = { tryCaptureAndValidate(manual = true) },
                 enabled = !validating,
                 shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f))
+                border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f)),
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
             ) {
                 Text("同步凭据", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelMedium)
             }
@@ -451,7 +513,8 @@ private fun QrLoginTab(
                         containerColor = ObsidianColors.Amber,
                         contentColor = ObsidianColors.OnAmber
                     ),
-                    shape = RoundedCornerShape(10.dp)
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
                 ) {
                     Text("跳转夸克授权", fontWeight = FontWeight.Bold)
                 }
@@ -459,7 +522,8 @@ private fun QrLoginTab(
             OutlinedButton(
                 onClick = { scope.launch { refreshKey++ } },
                 shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, ObsidianColors.Border)
+                border = BorderStroke(1.dp, ObsidianColors.Border),
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
             ) {
                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
@@ -476,9 +540,20 @@ private fun CookieLoginTab(
 ) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val view = LocalView.current
     var cookieText by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            focusManager.clearFocus()
+            keyboardController?.hide()
+            hideSoftKeyboard(view)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -519,7 +594,7 @@ private fun CookieLoginTab(
                 },
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(1.dp, ObsidianColors.Border),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
             ) {
                 Icon(Icons.Rounded.ContentPaste, null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
@@ -528,6 +603,9 @@ private fun CookieLoginTab(
             Button(
                 enabled = !busy && cookieText.isNotBlank(),
                 onClick = {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                    hideSoftKeyboard(view)
                     busy = true
                     error = ""
                     scope.launch {
@@ -547,7 +625,7 @@ private fun CookieLoginTab(
                     contentColor = ObsidianColors.OnAmber
                 ),
                 shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
             ) {
                 if (busy) {
                     CircularProgressIndicator(
@@ -625,7 +703,10 @@ private fun Web115LoginTab(
     }
 
     DisposableEffect(Unit) {
-        onDispose { webViewRef?.destroy() }
+        onDispose {
+            hideSoftKeyboard(webViewRef, clearViewFocus = true)
+            webViewRef?.destroy()
+        }
     }
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -650,7 +731,8 @@ private fun Web115LoginTab(
                 onClick = { tryCaptureAndValidate(manual = true) },
                 enabled = !validating,
                 shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f))
+                border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f)),
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
             ) {
                 Text("同步凭据", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelMedium)
             }
@@ -770,7 +852,8 @@ private fun Qr115LoginTab(
         OutlinedButton(
             onClick = { scope.launch { refreshKey++ } },
             shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.dp, ObsidianColors.Border)
+            border = BorderStroke(1.dp, ObsidianColors.Border),
+            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
         ) {
             Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
@@ -786,9 +869,20 @@ private fun Cookie115LoginTab(
 ) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val view = LocalView.current
     var cookieText by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            focusManager.clearFocus()
+            keyboardController?.hide()
+            hideSoftKeyboard(view)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -829,7 +923,7 @@ private fun Cookie115LoginTab(
                 },
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(1.dp, ObsidianColors.Border),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
             ) {
                 Icon(Icons.Rounded.ContentPaste, null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
@@ -838,6 +932,9 @@ private fun Cookie115LoginTab(
             Button(
                 enabled = !busy && cookieText.isNotBlank(),
                 onClick = {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                    hideSoftKeyboard(view)
                     busy = true
                     error = ""
                     scope.launch {
@@ -857,7 +954,7 @@ private fun Cookie115LoginTab(
                     contentColor = ObsidianColors.OnAmber
                 ),
                 shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
             ) {
                 if (busy) {
                     CircularProgressIndicator(

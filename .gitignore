@@ -53,7 +53,10 @@ android-native/captures/
 android-native/.cxx/
 
 # === Legacy v1.x Electron / Node / WebView workspace files (kept local, excluded from Pure-Native repo) ===
-/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/build-apple-release.yml
 /server/
 /web/
 /electron/

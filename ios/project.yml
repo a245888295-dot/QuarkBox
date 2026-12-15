@@ -6,24 +6,31 @@ options:
   xcodeVersion: "15.0"
 settings:
   base:
-    MARKETING_VERSION: "2.0.0"
-    CURRENT_PROJECT_VERSION: "200"
+    MARKETING_VERSION: "2.1.0"
+    CURRENT_PROJECT_VERSION: "210"
     SWIFT_VERSION: "5.9"
+    SWIFT_STRICT_CONCURRENCY: minimal
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
+packages:
+  QuarkBoxCore:
+    path: ../apple-core
 targets:
   QuarkBoxIOS:
     type: application
     platform: iOS
     deploymentTarget: "16.0"
+    dependencies:
+      - package: QuarkBoxCore
     sources:
       - path: Sources
+      - path: Assets.xcassets
     info:
       path: Info.plist
       properties:
         CFBundleDisplayName: QuarkBox
-        CFBundleShortVersionString: "2.0.0"
-        CFBundleVersion: "200"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSRequiresIPhoneOS: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -57,4 +64,5 @@ targets:
         PRODUCT_NAME: QuarkBox
         INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_STYLE: Automatic

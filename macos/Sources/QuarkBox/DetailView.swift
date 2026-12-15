@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import QuarkBoxCore
 
 struct DetailView: View {
     @EnvironmentObject var app: AppState
@@ -7,6 +9,7 @@ struct DetailView: View {
     @State private var selectedSeason: Int = 1
     @State private var selectedProvider: String = "all" // all | quark | 115
     @State private var hoveredFileId: String = ""
+    @State private var openingExternal = false
 
     private var seasons: [Int] {
         let pool = item.displayFiles(providerFilter: selectedProvider)
@@ -19,6 +22,119 @@ struct DetailView: View {
         if item.kind != "tv" { return pool }
         let activeSeason = seasons.contains(selectedSeason) ? selectedSeason : (seasons.first ?? 1)
         return pool.filter { ($0.season ?? 1) == activeSeason }
+    }
+
+    private var playbackFile: MediaFile? {
+        let automatic = selectedProvider == "all"
+        let candidates = automatic ? item.files : item.displayFiles(providerFilter: selectedProvider)
+        if let lastFid = app.progressMap[item.id]?.lastFid,
+           let last = candidates.first(where: { $0.fid == lastFid }) {
+            return last
+        }
+        return automatic ? item.defaultFile : seasonFiles.first
+    }
+
+    private func playSelection() {
+        let file = selectedProvider == "all" ? nil : playbackFile
+        guard selectedProvider == "all" || file != nil else {
+            app.showToast("当前网盘没有可播放的片源")
+            return
+        }
+        app.play(item: item, file: file)
+    }
+
+    private enum ExternalPlayer: String, CaseIterable {
+        case system = "系统默认"
+        case iina = "IINA"
+        case vlc = "VLC"
+        case mpv = "mpv"
+
+        @MainActor
+        func open(_ url: URL) async -> Bool {
+            switch self {
+            case .system:
+                return NSWorkspace.shared.open(url)
+            case .iina:
+                var link = URLComponents(string: "iina://weblink")
+                link?.queryItems = [URLQueryItem(name: "url", value: url.absoluteString)]
+                guard let target = link?.url else { return false }
+                return NSWorkspace.shared.open(target)
+            case .vlc, .mpv:
+                // macOS 版播放器不一定注册自定义协议，优先直接交给应用打开。
+                let workspace = NSWorkspace.shared
+                let bundleID = self == .vlc ? "org.videolan.vlc" : "io.mpv"
+                if let application = workspace.urlForApplication(withBundleIdentifier: bundleID) {
+                    do {
+                        _ = try await workspace.open([url], withApplicationAt: application, configuration: .init())
+                        return true
+                    } catch {
+                        return false
+                    }
+                }
+                guard let target = URL(string: "\(rawValue.lowercased())://\(url.absoluteString)") else { return false }
+                return workspace.open(target)
+            }
+        }
+    }
+
+    private var externalPlayerMenu: some View {
+        Menu {
+            ForEach(ExternalPlayer.allCases, id: \.self) { player in
+                Button(player.rawValue) {
+                    guard !openingExternal, let file = playbackFile else { return }
+                    openingExternal = true
+                    Task { await openExternal(player, file: file) }
+                }
+            }
+        } label: {
+            Label(openingExternal ? "准备中…" : "外部播放器", systemImage: "arrow.up.forward.app")
+        }
+        .fixedSize()
+        .disabled(openingExternal || playbackFile == nil)
+    }
+
+    @MainActor
+    private static func externalSource(for file: MediaFile, app: AppState, force: Bool) async throws
+        -> (url: String, cookie: String) {
+        if file.provider.lowercased() == "115" {
+            return try await app.net115.getDownloadUrlWithCookie(pickCode: file.pickCode, force: force)
+        }
+        let url = try await app.quark.getDownloadUrl(fid: file.fid, force: force)
+        return (url, app.quark.cookie)
+    }
+
+    @MainActor
+    private func openExternal(_ player: ExternalPlayer, file: MediaFile) async {
+        defer { openingExternal = false }
+        let is115 = file.provider.lowercased() == "115"
+        let state = app
+        if is115 && file.pickCode.isEmpty {
+            app.showToast("缺少 115 提取码，请重新扫描片源")
+            return
+        }
+        do {
+            let source = try await Self.externalSource(for: file, app: state, force: false)
+            guard let local = LocalStreamProxy.shared.registerStream(
+                remoteUrl: source.url, cookie: source.cookie,
+                userAgent: is115 ? Netdisk115Client.ua115Browser : QuarkClient.pcClientUA,
+                referer: is115 ? Netdisk115Client.referer115 : "https://pan.quark.cn/",
+                origin: is115 ? Netdisk115Client.origin115 : "https://pan.quark.cn",
+                knownSize: file.size, ext: file.ext,
+                refreshAuth: { [weak state] in
+                    guard let state else { return nil }
+                    return try? await Self.externalSource(for: file, app: state, force: true)
+                }
+            ), let url = URL(string: local) else {
+                app.showToast("无法创建本地播放流")
+                return
+            }
+            if !(await player.open(url)) {
+                LocalStreamProxy.shared.unregisterStream(local)
+                app.showToast("无法打开\(player.rawValue)，请检查播放器是否已安装")
+            }
+        } catch {
+            app.showToast("获取外部播放流失败：\(error.localizedDescription)")
+        }
     }
 
     var body: some View {
@@ -119,12 +235,12 @@ struct DetailView: View {
                                 }
 
                                 HStack(spacing: 12) {
-                                    Button {
-                                        app.play(item: item)
-                                    } label: {
+                                    Button(action: playSelection) {
                                         Label("立即播放", systemImage: "play.fill")
                                     }
                                     .buttonStyle(PrimaryAmberButtonStyle())
+
+                                    externalPlayerMenu
 
                                     Button {
                                         app.rematchTarget = item
