@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -46,6 +47,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.DragIndicator
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Movie
@@ -233,86 +235,102 @@ fun CollectionPosterCard(
             .hoverable(interactionSource = interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
     ) {
-        // Stacked box-set deck visual cue above the poster
-        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.84f)
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
-                    .background(ObsidianColors.Amber.copy(alpha = 0.25f))
-            )
-            Spacer(Modifier.height(2.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.92f)
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
-                    .background(ObsidianColors.Amber.copy(alpha = 0.45f))
-            )
-        }
-
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
-                .shadow(
-                    elevation = if (active) 14.dp else 4.dp,
-                    shape = RoundedCornerShape(12.dp),
-                    ambientColor = ObsidianColors.Amber.copy(alpha = 0.45f),
-                    spotColor = ObsidianColors.Amber.copy(alpha = 0.55f)
-                )
-                .clip(RoundedCornerShape(12.dp))
-                .background(ObsidianColors.Card)
-                .border(if (focused) 3.dp else if (active) 2.dp else 1.2.dp, borderColor, RoundedCornerShape(12.dp))
         ) {
-            val cover = collection.coverItem
-            if (cover != null) {
-                PosterArtwork(item = cover, store = store, modifier = Modifier.fillMaxSize())
-            } else {
-                FallbackPosterArt(title = collection.title, year = null, modifier = Modifier.fillMaxSize())
-            }
-
+            // Subtle stacked box-set deck cue kept inside the shared 2:3 bounds so row baselines stay aligned
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(64.dp)
-                    .align(Alignment.BottomCenter)
-                    .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC08090C))))
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth(0.84f)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+                    .background(ObsidianColors.Amber.copy(alpha = 0.28f))
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 3.dp)
+                    .fillMaxWidth(0.92f)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+                    .background(ObsidianColors.Amber.copy(alpha = 0.48f))
             )
 
-            // Top-left Amber Collection Badge
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(6.dp)
-                    .clip(RoundedCornerShape(5.dp))
-                    .background(ObsidianColors.Amber)
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                    .fillMaxSize()
+                    .padding(top = 6.dp)
+                    .shadow(
+                        elevation = if (active) 14.dp else 4.dp,
+                        shape = RoundedCornerShape(12.dp),
+                        ambientColor = ObsidianColors.Amber.copy(alpha = 0.45f),
+                        spotColor = ObsidianColors.Amber.copy(alpha = 0.55f)
+                    )
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ObsidianColors.Card)
+                    .border(if (focused) 3.dp else if (active) 2.dp else 1.2.dp, borderColor, RoundedCornerShape(12.dp))
             ) {
-                Text(
-                    text = "合集 · ${collection.items.size}部",
-                    color = ObsidianColors.OnAmber,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
-            }
+                val cover = collection.coverItem
+                if (cover != null) {
+                    PosterArtwork(item = cover, store = store, modifier = Modifier.fillMaxSize())
+                } else {
+                    FallbackPosterArt(title = collection.title, year = null, modifier = Modifier.fillMaxSize())
+                }
 
-            if (collection.bestRating > 0.1) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp)
+                        .fillMaxWidth()
+                        .height(64.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC08090C))))
+                )
+
+                // Top-left Amber Collection Badge (compact padding so 3-col phone cards don't collide with rating)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(5.dp)
                         .clip(RoundedCornerShape(5.dp))
-                        .background(Color(0xCC090B10))
+                        .background(ObsidianColors.Amber)
                         .padding(horizontal = 5.dp, vertical = 2.dp)
                 ) {
                     Text(
-                        text = String.format("%.1f", collection.bestRating),
-                        color = ObsidianColors.AmberBright,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold
+                        text = "合集·${collection.items.size}部",
+                        color = ObsidianColors.OnAmber,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1
                     )
+                }
+
+                if (collection.bestRating > 0.1) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(5.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(Color(0xCC090B10))
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Star,
+                            contentDescription = null,
+                            tint = ObsidianColors.Amber,
+                            modifier = Modifier.size(10.dp)
+                        )
+                        Spacer(Modifier.width(2.dp))
+                        Text(
+                            text = String.format("%.1f", collection.bestRating),
+                            color = ObsidianColors.AmberBright,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }
@@ -321,13 +339,12 @@ fun CollectionPosterCard(
         Text(
             text = collection.title,
             color = if (active) ObsidianColors.AmberBright else ObsidianColors.TextPrimary,
-            style = MaterialTheme.typography.titleMedium,
+            style = MaterialTheme.typography.titleMedium.copy(fontSize = 13.5.sp),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
-        Spacer(Modifier.height(2.dp))
         Text(
-            text = collection.yearSpan,
+            text = collection.yearSpan.ifBlank { "电影系列" },
             color = ObsidianColors.Amber,
             style = MaterialTheme.typography.labelSmall,
             maxLines = 1,
@@ -344,7 +361,9 @@ fun PosterCard(
     progress: WatchProgress?,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    clickEnabled: Boolean = true,
+    designModeHint: Boolean = false
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -390,6 +409,7 @@ fun PosterCard(
     val borderColor by animateColorAsState(
         targetValue = when {
             focused -> TvFocusRingColor
+            designModeHint -> ObsidianColors.Amber.copy(alpha = 0.78f)
             active -> ObsidianColors.Amber.copy(alpha = 0.92f)
             else -> ObsidianColors.Border.copy(alpha = 0.65f)
         },
@@ -399,6 +419,7 @@ fun PosterCard(
     val borderWidth by animateDpAsState(
         targetValue = when {
             focused -> 3.dp
+            designModeHint -> 1.5.dp
             active -> 1.8.dp
             else -> 1.dp
         },
@@ -425,11 +446,17 @@ fun PosterCard(
                 translationY = liftPx
             }
             .hoverable(interactionSource = interaction)
-            .combinedClickable(
-                interactionSource = interaction,
-                indication = null,
-                onClick = onClick,
-                onLongClick = onLongClick
+            .then(
+                if (clickEnabled) {
+                    Modifier.combinedClickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        onClick = onClick,
+                        onLongClick = onLongClick
+                    )
+                } else {
+                    Modifier
+                }
             )
     ) {
         Box(
@@ -496,7 +523,7 @@ fun PosterCard(
             val hasCover = remember(item.coverLocal, item.coverRemote, item.meta?.coverLocal, item.meta?.coverUrl) {
                 store.resolveCoverModel(item) != null
             }
-            if (hasCover && playReveal > 0.02f) {
+            if (hasCover && playReveal > 0.02f && !designModeHint) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -521,6 +548,33 @@ fun PosterCard(
                 }
             }
 
+            if (designModeHint) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xCF0C0E14))
+                        .border(1.dp, ObsidianColors.Amber.copy(alpha = 0.8f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DragIndicator,
+                        contentDescription = null,
+                        tint = ObsidianColors.AmberBright,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Spacer(Modifier.width(2.dp))
+                    Text(
+                        text = if (clickEnabled) "点选归类" else "拖入 / 点选",
+                        color = ObsidianColors.AmberBright,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
+
             // Top-left quality badge (4K / 2K / HDR)
             val qLabel = when {
                 item.has4K && item.hasHdr -> "4K HDR"
@@ -532,18 +586,18 @@ fun PosterCard(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(6.dp)
-                        .clip(RoundedCornerShape(6.dp))
+                        .padding(5.dp)
+                        .clip(RoundedCornerShape(5.dp))
                         .background(
                             if (item.has4K) ObsidianColors.Amber.copy(alpha = 0.92f)
                             else Color(0xB8111319)
                         )
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
                 ) {
                     Text(
                         text = qLabel,
                         color = if (item.has4K) ObsidianColors.OnAmber else ObsidianColors.TextPrimary,
-                        fontSize = 9.5.sp,
+                        fontSize = 8.5.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1
                     )
@@ -556,23 +610,24 @@ fun PosterCard(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .clip(RoundedCornerShape(6.dp))
+                        .padding(5.dp)
+                        .clip(RoundedCornerShape(5.dp))
                         .background(Color(0xC2090B10))
-                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Star,
                         contentDescription = null,
                         tint = ObsidianColors.Amber,
-                        modifier = Modifier.size(11.dp)
+                        modifier = Modifier.size(10.dp)
                     )
                     Spacer(Modifier.width(2.dp))
                     Text(
                         text = String.format("%.1f", item.rating),
                         color = ObsidianColors.AmberBright,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
                     )
                 }
             }
@@ -583,28 +638,31 @@ fun PosterCard(
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .padding(horizontal = 7.dp, vertical = 7.dp)
+                        .padding(horizontal = 5.dp, vertical = 6.dp)
                         .clip(RoundedCornerShape(5.dp))
                         .background(Color(0xC2090B10))
-                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
                 ) {
                     Text(
-                        text = "全 $epCount 集",
+                        text = "全${epCount}集",
                         color = ObsidianColors.TextPrimary,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Medium
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1
                     )
                 }
             }
 
-            // Bottom-right dual-cloud / 115 provider badge
-            val provBadge = item.providerBadgeLabel
+            // Bottom-right multi-cloud / provider badge (bounded width for 3-col compact cards)
+            val rawBadge = item.providerBadgeLabel
+            val provBadge = if (item.hasMultipleProviders && rawBadge.length > 7) "多源" else rawBadge
             if (provBadge.isNotBlank()) {
                 val isDual = item.hasMultipleProviders
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(horizontal = 7.dp, vertical = 7.dp)
+                        .padding(horizontal = 5.dp, vertical = 6.dp)
+                        .widthIn(max = 56.dp)
                         .clip(RoundedCornerShape(5.dp))
                         .background(if (isDual) Color(0xDC2A1F0B) else Color(0xCC0D1B2E))
                         .border(
@@ -612,14 +670,15 @@ fun PosterCard(
                             if (isDual) ObsidianColors.Amber.copy(alpha = 0.65f) else Color(0xFF38BDF8).copy(alpha = 0.55f),
                             RoundedCornerShape(5.dp)
                         )
-                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
                 ) {
                     Text(
                         text = provBadge,
                         color = if (isDual) ObsidianColors.AmberBright else Color(0xFF7DD3FC),
-                        fontSize = 9.sp,
+                        fontSize = 8.5.sp,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -656,15 +715,13 @@ fun PosterCard(
             item.meta?.genres?.firstOrNull()?.let { add(it) }
             if (item.isTv && item.meta?.genres.isNullOrEmpty()) add("剧集")
         }.joinToString(" · ")
-        if (sub.isNotBlank()) {
-            Text(
-                text = sub,
-                color = ObsidianColors.TextMuted,
-                style = MaterialTheme.typography.labelSmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
+        Text(
+            text = sub.ifBlank { " " },
+            color = ObsidianColors.TextMuted,
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
@@ -802,10 +859,12 @@ fun ContinueWatchingCard(
                                 .padding(horizontal = 5.dp, vertical = 1.dp)
                         ) {
                             Text(
-                                text = "双源",
+                                text = if (item.providerBadgeLabel.length > 7) "多源" else item.providerBadgeLabel.ifBlank { "多源" },
                                 color = ObsidianColors.AmberBright,
                                 fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -1127,7 +1186,7 @@ private fun HeroSlide(
 
                 Spacer(Modifier.height(16.dp))
 
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(if (isWide) 10.dp else 8.dp)) {
                     Button(
                         onClick = onPlay,
                         colors = ButtonDefaults.buttonColors(
@@ -1135,14 +1194,14 @@ private fun HeroSlide(
                             contentColor = ObsidianColors.OnAmber
                         ),
                         shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(horizontal = if (isWide) 20.dp else 12.dp, vertical = 10.dp),
                         modifier = Modifier
                             .optionalFocusRequester(primaryFocusRequester)
                             .tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("立即播放", fontWeight = FontWeight.Bold)
+                        Text("立即播放", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                     }
 
                     OutlinedButton(
@@ -1153,10 +1212,10 @@ private fun HeroSlide(
                             contentColor = ObsidianColors.TextPrimary,
                             containerColor = Color(0x44000000)
                         ),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(horizontal = if (isWide) 16.dp else 12.dp, vertical = 10.dp),
                         modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
-                        Text("影片详情")
+                        Text(if (isWide) "影片详情" else "详情", maxLines = 1, softWrap = false)
                     }
                 }
             }

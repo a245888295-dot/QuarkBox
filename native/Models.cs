@@ -11,6 +11,12 @@ namespace QuarkBoxNative
         public string Cookies115 = "";
         public QuarkUser User115;
         public QuarkMember Member115;
+        public string CookiesBaidu = "";
+        public QuarkUser UserBaidu;
+        public QuarkMember MemberBaidu;
+        public Dictionary<string, string> DuplicatePlatformChoices = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public List<CustomFolder> CustomFolders = new List<CustomFolder>();
+        public Dictionary<string, long> DeletedCustomFolders = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         public List<ScanRoot> ScanRoots = new List<ScanRoot>();
         public bool AutoMatch = true;
         public bool PreferOriginalStream = false;
@@ -37,6 +43,37 @@ namespace QuarkBoxNative
         public string MemberType = "";
         public long TotalCapacity;
         public long UseCapacity;
+    }
+
+    public class CustomFolder
+    {
+        public string Id = "";
+        public string Name = "";
+        public List<string> ItemIds = new List<string>();
+        public long CreatedAt;
+        public long UpdatedAt;
+    }
+
+    public class DuplicateProviderOption
+    {
+        public string Provider = "";
+        public int FileCount;
+        public string BestResolution = "";
+        public long TotalSize;
+        public string SampleFileName = "";
+    }
+
+    public class DuplicateConflict
+    {
+        public string ConflictKey = "";
+        public string ItemId = "";
+        public string Title = "";
+        public string Kind = "movie";
+        public int? Year;
+        public string Cover = "";
+        public string CoverRemote = "";
+        public string DefaultProvider = "";
+        public List<DuplicateProviderOption> Options = new List<DuplicateProviderOption>();
     }
 
     public class ScanRoot
@@ -178,8 +215,11 @@ namespace QuarkBoxNative
             get
             {
                 if (Files != null && Files.Count > 0)
-                    return Files.Exists(delegate(MediaFile f) { return !string.Equals(f.Provider, "115", StringComparison.OrdinalIgnoreCase); });
-                return !string.Equals(Provider, "115", StringComparison.OrdinalIgnoreCase);
+                    return Files.Exists(delegate(MediaFile f)
+                    {
+                        return string.IsNullOrEmpty(f.Provider) || string.Equals(f.Provider, "quark", StringComparison.OrdinalIgnoreCase);
+                    });
+                return string.IsNullOrEmpty(Provider) || string.Equals(Provider, "quark", StringComparison.OrdinalIgnoreCase);
             }
         }
 
@@ -193,17 +233,39 @@ namespace QuarkBoxNative
             }
         }
 
+        public bool HasBaidu
+        {
+            get
+            {
+                if (Files != null && Files.Count > 0)
+                    return Files.Exists(delegate(MediaFile f) { return string.Equals(f.Provider, "baidu", StringComparison.OrdinalIgnoreCase); });
+                return string.Equals(Provider, "baidu", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
         public bool HasMultipleProviders
         {
-            get { return HasQuark && Has115; }
+            get
+            {
+                int n = 0;
+                if (HasQuark) n++;
+                if (Has115) n++;
+                if (HasBaidu) n++;
+                return n >= 2;
+            }
         }
 
         public string ProviderBadgeLabel
         {
             get
             {
-                if (HasQuark && Has115) return "夸克 · 115";
+                var labels = new List<string>();
+                if (HasQuark) labels.Add("夸克");
+                if (Has115) labels.Add("115");
+                if (HasBaidu) labels.Add("百度");
+                if (labels.Count >= 2) return string.Join(" · ", labels.ToArray());
                 if (Has115) return "115";
+                if (HasBaidu) return "百度";
                 return "";
             }
         }
@@ -231,17 +293,171 @@ namespace QuarkBoxNative
         public List<MediaFile> GetDisplayFiles(string providerFilter = "all")
         {
             if (Files == null || Files.Count == 0) return new List<MediaFile>();
+            string pf = string.IsNullOrEmpty(providerFilter) ? "quark" : providerFilter.ToLowerInvariant();
             List<MediaFile> pool;
-            if (string.Equals(providerFilter, "115", StringComparison.OrdinalIgnoreCase))
+            if (pf == "115")
                 pool = Files.FindAll(delegate(MediaFile f) { return string.Equals(f.Provider, "115", StringComparison.OrdinalIgnoreCase); });
-            else if (string.Equals(providerFilter, "quark", StringComparison.OrdinalIgnoreCase))
-                pool = Files.FindAll(delegate(MediaFile f) { return !string.Equals(f.Provider, "115", StringComparison.OrdinalIgnoreCase); });
+            else if (pf == "baidu")
+                pool = Files.FindAll(delegate(MediaFile f) { return string.Equals(f.Provider, "baidu", StringComparison.OrdinalIgnoreCase); });
+            else if (pf == "quark")
+                pool = Files.FindAll(delegate(MediaFile f)
+                {
+                    return string.IsNullOrEmpty(f.Provider) || string.Equals(f.Provider, "quark", StringComparison.OrdinalIgnoreCase);
+                });
             else
                 pool = new List<MediaFile>(Files);
 
             if (Kind != "tv") return pool;
-            if (!string.Equals(providerFilter, "all", StringComparison.OrdinalIgnoreCase)) return pool;
+            if (pf != "all") return pool;
             return MediaParser.CollapseBestEpisodeAcrossProviders(pool);
+        }
+    }
+
+    public static class CustomFolderHelper
+    {
+        public static MediaItem GetCoverItem(CustomFolder folder, List<MediaItem> library)
+        {
+            if (folder == null || library == null || folder.ItemIds == null) return null;
+            foreach (var id in folder.ItemIds)
+            {
+                if (string.IsNullOrEmpty(id)) continue;
+                foreach (var it in library)
+                {
+                    if (it != null && string.Equals(it.Id, id, StringComparison.OrdinalIgnoreCase)) return it;
+                }
+            }
+            return null;
+        }
+
+        public static void MoveItemToFolder(AppStore store, string itemId, string targetFolderId)
+        {
+            if (store == null || store.Config == null || string.IsNullOrEmpty(itemId) || string.IsNullOrEmpty(targetFolderId)) return;
+            lock (store.ConfigLock)
+            {
+            var folders = store.Config.CustomFolders;
+            if (folders == null) return;
+            CustomFolder target = null;
+            foreach (var f in folders)
+            {
+                if (f == null) continue;
+                if (string.Equals(f.Id, targetFolderId, StringComparison.OrdinalIgnoreCase)) target = f;
+            }
+            if (target == null) return;
+            if (target.ItemIds == null) target.ItemIds = new List<string>();
+
+            long now = JsonHelper.NowMs();
+            foreach (var f in folders)
+            {
+                if (f == null || f == target) continue;
+                if (f.ItemIds == null) continue;
+                if (f.ItemIds.RemoveAll(delegate(string x) { return string.Equals(x, itemId, StringComparison.OrdinalIgnoreCase); }) > 0)
+                    f.UpdatedAt = now;
+            }
+            bool exists = target.ItemIds.Exists(delegate(string x) { return string.Equals(x, itemId, StringComparison.OrdinalIgnoreCase); });
+            if (!exists) target.ItemIds.Add(itemId);
+            target.UpdatedAt = now;
+            store.SaveConfig();
+            }
+        }
+
+        public static void RemoveItemFromFolder(AppStore store, string itemId, string folderId)
+        {
+            if (store == null || store.Config == null || string.IsNullOrEmpty(itemId) || string.IsNullOrEmpty(folderId)) return;
+            lock (store.ConfigLock)
+            {
+            var folders = store.Config.CustomFolders;
+            if (folders == null) return;
+            bool changed = false;
+            foreach (var f in folders)
+            {
+                if (f == null || f.ItemIds == null) continue;
+                if (!string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase)) continue;
+                int removed = f.ItemIds.RemoveAll(delegate(string x) { return string.Equals(x, itemId, StringComparison.OrdinalIgnoreCase); });
+                if (removed > 0)
+                {
+                    f.UpdatedAt = JsonHelper.NowMs();
+                    changed = true;
+                }
+            }
+            if (changed) store.SaveConfig();
+            }
+        }
+
+        public static void DeleteFolder(AppStore store, string folderId)
+        {
+            if (store == null || store.Config == null || string.IsNullOrEmpty(folderId)) return;
+            lock (store.ConfigLock)
+            {
+            var folders = store.Config.CustomFolders;
+            if (folders == null) return;
+            int removed = folders.RemoveAll(delegate(CustomFolder f)
+            {
+                return f == null || string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase);
+            });
+            if (removed > 0)
+            {
+                if (store.Config.DeletedCustomFolders == null)
+                    store.Config.DeletedCustomFolders = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                store.Config.DeletedCustomFolders[folderId] = JsonHelper.NowMs();
+                store.SaveConfig();
+            }
+            }
+        }
+
+        public static void CreateCustomFolder(AppStore store, CustomFolder folder)
+        {
+            if (store == null || store.Config == null || folder == null || string.IsNullOrEmpty(folder.Id)) return;
+            lock (store.ConfigLock)
+            {
+            if (store.Config.CustomFolders == null) store.Config.CustomFolders = new List<CustomFolder>();
+            store.Config.CustomFolders.RemoveAll(delegate(CustomFolder f)
+            {
+                return f == null || string.Equals(f.Id, folder.Id, StringComparison.OrdinalIgnoreCase);
+            });
+            store.Config.CustomFolders.Add(folder);
+            if (store.Config.DeletedCustomFolders != null)
+                store.Config.DeletedCustomFolders.Remove(folder.Id);
+            store.SaveConfig();
+            }
+        }
+
+        public static CustomFolder AdoptCollectionAsFolder(AppStore store, string name, List<string> itemIds)
+        {
+            if (store == null || store.Config == null) return null;
+            string cleanName = string.IsNullOrWhiteSpace(name) ? "新建文件夹" : name.Trim();
+            var dedup = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (itemIds != null)
+            {
+                foreach (var id in itemIds)
+                {
+                    if (!string.IsNullOrEmpty(id) && seen.Add(id)) dedup.Add(id);
+                }
+            }
+            long now = JsonHelper.NowMs();
+            var created = new CustomFolder
+            {
+                Id = "cf_" + Guid.NewGuid().ToString("N").Substring(0, 12),
+                Name = cleanName,
+                ItemIds = dedup,
+                CreatedAt = now,
+                UpdatedAt = now
+            };
+            lock (store.ConfigLock)
+            {
+                if (store.Config.CustomFolders == null) store.Config.CustomFolders = new List<CustomFolder>();
+                foreach (var f in store.Config.CustomFolders)
+                {
+                    if (f == null || f.ItemIds == null) continue;
+                    if (f.ItemIds.RemoveAll(delegate(string x) { return seen.Contains(x); }) > 0)
+                        f.UpdatedAt = now;
+                }
+                store.Config.CustomFolders.Add(created);
+                if (store.Config.DeletedCustomFolders != null)
+                    store.Config.DeletedCustomFolders.Remove(created.Id);
+                store.SaveConfig();
+            }
+            return created;
         }
     }
 
@@ -316,6 +532,7 @@ namespace QuarkBoxNative
     {
         public string Resolution = ""; // raw, 4k, 2k, super, high, normal, low
         public string Url = "";
+        public bool IsOriginal;
         public int Width;
         public int Height;
         public double Duration;

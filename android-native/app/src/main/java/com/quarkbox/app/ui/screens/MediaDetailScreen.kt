@@ -129,6 +129,7 @@ import com.quarkbox.app.ui.components.tvFieldKeyNav
 import com.quarkbox.app.ui.components.tvFocusHighlight
 import com.quarkbox.app.ui.theme.AdaptiveLayout
 import com.quarkbox.app.ui.theme.ObsidianColors
+import com.quarkbox.app.ui.theme.ScreenSizeClass
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.io.File
@@ -164,11 +165,15 @@ fun MediaDetailScreen(
         label = "detailOffsetY"
     )
 
-    val primaryFile = remember(item, progress) {
+    var selectedProvider by remember(item.id) { mutableStateOf("all") }
+    val primaryFile = remember(item, progress, selectedProvider) {
+        val pool = if (selectedProvider == "all") item.files else item.displayFiles(selectedProvider)
         if (progress != null && progress.fid.isNotBlank()) {
-            item.files.firstOrNull { it.fid == progress.fid } ?: item.files.firstOrNull()
+            pool.firstOrNull { it.fid == progress.fid }
+                ?: if (selectedProvider == "all") item.files.firstOrNull { it.fid == item.defaultFid } ?: pool.firstOrNull()
+                else pool.firstOrNull()
         } else {
-            item.files.firstOrNull { it.fid == item.defaultFid } ?: item.files.firstOrNull()
+            pool.firstOrNull { it.fid == item.defaultFid } ?: pool.firstOrNull()
         }
     }
     val backButtonRequester = remember(primaryFile == null, contentFocusRequester) {
@@ -241,18 +246,28 @@ fun MediaDetailScreen(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                Spacer(Modifier.width(8.dp))
                 OutlinedButton(
                     onClick = { showRematchDialog = true },
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.55f)),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    contentPadding = PaddingValues(
+                        horizontal = if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 10.dp else 12.dp,
+                        vertical = 6.dp
+                    ),
                     modifier = Modifier
                         .let { m -> if (adaptive.useSplitDetail && hasRightFocusableItems) m.focusProperties { down = rightSectionRequester } else m }
                         .tvFocusHighlight(RoundedCornerShape(10.dp))
                 ) {
                     Icon(Icons.Rounded.AutoAwesome, null, tint = ObsidianColors.Amber, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("编辑 / 识别", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        text = if (adaptive.sizeClass == ScreenSizeClass.COMPACT) "编辑" else "编辑 / 识别",
+                        color = ObsidianColors.AmberBright,
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
                 Spacer(Modifier.width(6.dp))
                 IconButton(
@@ -333,7 +348,7 @@ fun MediaDetailScreen(
                             }
                         }
                         Spacer(Modifier.height(10.dp))
-                        DetailTechCard(item = item)
+                        DetailTechCard(item = item, selectedFile = primaryFile)
                     }
 
                     // Right scrollable metadata & episode grid
@@ -349,6 +364,8 @@ fun MediaDetailScreen(
                             item = item,
                             progress = progress,
                             adaptive = adaptive,
+                            selectedProvider = selectedProvider,
+                            onSelectProvider = { selectedProvider = it },
                             firstItemFocusRequester = rightSectionRequester,
                             leftReturnFocusRequester = if (primaryFile != null) primaryActionRequester else backButtonRequester,
                             onPlayFile = { onPlay(item, it) },
@@ -403,7 +420,13 @@ fun MediaDetailScreen(
                             val dirs = item.meta?.directors?.take(2)?.joinToString(" / ").orEmpty()
                             if (dirs.isNotBlank()) {
                                 Spacer(Modifier.height(8.dp))
-                                Text("导演：$dirs", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
+                                Text(
+                                    text = "导演：$dirs",
+                                    color = ObsidianColors.TextSecondary,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
@@ -435,13 +458,17 @@ fun MediaDetailScreen(
                         }
                     }
 
-                    Spacer(Modifier.height(18.dp))
+                    Spacer(Modifier.height(16.dp))
+                    DetailTechCard(item = item, selectedFile = primaryFile)
+                    Spacer(Modifier.height(16.dp))
                     DetailSynopsisAndCast(item = item)
                     Spacer(Modifier.height(20.dp))
                     DetailEpisodesAndFiles(
                         item = item,
                         progress = progress,
                         adaptive = adaptive,
+                        selectedProvider = selectedProvider,
+                        onSelectProvider = { selectedProvider = it },
                         onPlayFile = { onPlay(item, it) },
                         onInspectFile = { inspectFile = it }
                     )
@@ -572,9 +599,18 @@ private fun DetailBadgesRow(item: MediaItem) {
             }
         }
         if (item.hasMultipleProviders) {
-            MetaPill("夸克 + 115 双源已合并", accent = true)
+            val names = buildList {
+                if (item.hasQuark) add("夸克")
+                if (item.has115) add("115")
+                if (item.hasBaidu) add("百度")
+            }
+            MetaPill("${names.joinToString(" + ")} ${names.size} 源已合并", accent = true)
+        } else if (item.hasBaidu) {
+            MetaPill("百度网盘", accent = true)
         } else if (item.has115) {
             MetaPill("115 网盘", accent = true)
+        } else if (item.hasQuark) {
+            MetaPill("夸克网盘")
         }
         if (item.manualLocked) MetaPill("已手动锁定")
         if (item.year != null) MetaPill(item.year.toString())
@@ -646,7 +682,7 @@ private fun DetailSynopsisAndCast(item: MediaItem) {
 }
 
 @Composable
-private fun DetailTechCard(item: MediaItem) {
+private fun DetailTechCard(item: MediaItem, selectedFile: MediaFile? = null) {
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = ObsidianColors.Surface,
@@ -656,15 +692,24 @@ private fun DetailTechCard(item: MediaItem) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("资源信息", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelLarge)
             if (item.hasMultipleProviders) {
+                val names = buildList {
+                    if (item.hasQuark) add("夸克")
+                    if (item.has115) add("115")
+                    if (item.hasBaidu) add("百度")
+                }
                 Text(
-                    "片源：夸克 + 115 双网盘 (${item.files.size} 个文件)",
+                    "片源：${names.joinToString(" + ")} 多网盘 (${item.files.size} 个文件)",
                     color = ObsidianColors.AmberBright.copy(alpha = 0.9f),
                     style = MaterialTheme.typography.labelMedium
                 )
+            } else if (item.hasBaidu) {
+                Text("片源：百度网盘", color = Color(0xFF86EFAC), style = MaterialTheme.typography.labelMedium)
             } else if (item.has115) {
                 Text("片源：115 网盘", color = Color(0xFF7DD3FC), style = MaterialTheme.typography.labelMedium)
+            } else {
+                Text("片源：夸克网盘", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
             }
-            val f = item.files.firstOrNull()
+            val f = selectedFile ?: item.files.firstOrNull()
             if (f != null) {
                 Text("格式：${f.ext.uppercase()} · ${formatFileSize(f.size)}", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
                 if (f.quality.codec.isNotBlank()) {
@@ -673,7 +718,13 @@ private fun DetailTechCard(item: MediaItem) {
             }
             Text("外挂字幕：${item.subtitles.size} 条已匹配", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
             if (item.sourceRootName.isNotBlank()) {
-                Text("来源目录：${item.sourceRootName}", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelSmall)
+                Text(
+                    "来源目录：${item.sourceRootName}",
+                    color = ObsidianColors.TextMuted,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
@@ -685,36 +736,39 @@ private fun DetailEpisodesAndFiles(
     item: MediaItem,
     progress: WatchProgress?,
     adaptive: AdaptiveLayout,
+    selectedProvider: String = "all",
+    onSelectProvider: (String) -> Unit = {},
     firstItemFocusRequester: FocusRequester? = null,
     leftReturnFocusRequester: FocusRequester? = null,
     onPlayFile: (MediaFile) -> Unit,
     onInspectFile: (MediaFile) -> Unit
 ) {
-    var selectedProvider by remember(item.id) { mutableStateOf("all") }
     val displayFiles = remember(item.files, selectedProvider) {
         item.displayFiles(selectedProvider)
     }
     val providerClaimsFirst = item.hasMultipleProviders && item.files.isNotEmpty()
 
     if (providerClaimsFirst) {
-        val quarkCount = remember(item.files) { item.files.count { !it.provider.equals("115", ignoreCase = true) } }
+        val quarkCount = remember(item.files) { item.files.count { it.provider.isBlank() || it.provider.equals("quark", ignoreCase = true) } }
         val p115Count = remember(item.files) { item.files.count { it.provider.equals("115", ignoreCase = true) } }
+        val pBaiduCount = remember(item.files) { item.files.count { it.provider.equals("baidu", ignoreCase = true) } }
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.padding(bottom = 12.dp)
         ) {
-            val sourceOptions = listOf(
-                Triple("all", if (item.isTv) "自动最优" else "全部片源 (${item.files.size})", true),
-                Triple("quark", "夸克网盘 ($quarkCount)", false),
-                Triple("115", "115 网盘 ($p115Count)", false)
-            )
+            val sourceOptions = buildList {
+                add(Triple("all", if (item.isTv) "自动最优" else "全部片源 (${item.files.size})", true))
+                if (quarkCount > 0) add(Triple("quark", "夸克网盘 ($quarkCount)", false))
+                if (p115Count > 0) add(Triple("115", "115 网盘 ($p115Count)", false))
+                if (pBaiduCount > 0) add(Triple("baidu", "百度网盘 ($pBaiduCount)", false))
+            }
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 itemsIndexed(sourceOptions) { idx, (key, label, _) ->
                     val sel = selectedProvider == key
                     FilterChip(
                         selected = sel,
-                        onClick = { selectedProvider = key },
+                        onClick = { onSelectProvider(key) },
                         label = { Text(label, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium) },
                         modifier = Modifier
                             .let { m -> if (idx == 0) m.optionalFocusRequester(firstItemFocusRequester) else m }
@@ -725,8 +779,16 @@ private fun DetailEpisodesAndFiles(
                             }
                             .tvFocusHighlight(RoundedCornerShape(8.dp)),
                         colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = if (key == "115") Color(0xFF102A43) else ObsidianColors.AmberDim,
-                            selectedLabelColor = if (key == "115") Color(0xFF7DD3FC) else ObsidianColors.AmberBright,
+                            selectedContainerColor = when (key) {
+                                "115" -> Color(0xFF102A43)
+                                "baidu" -> Color(0xFF0F2A1D)
+                                else -> ObsidianColors.AmberDim
+                            },
+                            selectedLabelColor = when (key) {
+                                "115" -> Color(0xFF7DD3FC)
+                                "baidu" -> Color(0xFF86EFAC)
+                                else -> ObsidianColors.AmberBright
+                            },
                             containerColor = ObsidianColors.Surface,
                             labelColor = ObsidianColors.TextSecondary
                         )
@@ -740,7 +802,13 @@ private fun DetailEpisodesAndFiles(
         val seasons = remember(displayFiles) {
             displayFiles.map { it.season ?: 1 }.distinct().sorted()
         }
-        var selectedSeason by remember(seasons) { mutableStateOf(seasons.firstOrNull() ?: 1) }
+        val progressSeason = remember(displayFiles, progress?.fid) {
+            val pfid = progress?.fid.orEmpty()
+            if (pfid.isBlank()) null else displayFiles.firstOrNull { it.fid == pfid }?.season
+        }
+        var selectedSeason by remember(seasons, progressSeason) {
+            mutableStateOf(progressSeason?.takeIf { it in seasons } ?: seasons.firstOrNull() ?: 1)
+        }
         val seasonFiles = remember(displayFiles, selectedSeason) {
             displayFiles.filter { (it.season ?: 1) == selectedSeason }
         }
@@ -751,7 +819,7 @@ private fun DetailEpisodesAndFiles(
             Text("选集播放", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.width(8.dp))
             val epSummary = if (item.hasMultipleProviders && selectedProvider == "all") {
-                "共 ${item.distinctEpisodeCount} 集 · 双源已合并"
+                "共 ${item.distinctEpisodeCount} 集 · 多源已合并"
             } else {
                 "共 ${displayFiles.size} 集"
             }
@@ -823,6 +891,7 @@ private fun DetailEpisodesAndFiles(
                             label = "epBorder"
                         )
                         val is115File = file.provider.equals("115", ignoreCase = true)
+                        val isBaiduFile = file.provider.equals("baidu", ignoreCase = true)
 
                         Surface(
                             shape = RoundedCornerShape(10.dp),
@@ -861,8 +930,16 @@ private fun DetailEpisodesAndFiles(
                                 )
                                 if (item.hasMultipleProviders) {
                                     Text(
-                                        text = if (is115File) "115" else "夸",
-                                        color = if (is115File) Color(0xFF7DD3FC) else ObsidianColors.Amber.copy(alpha = 0.85f),
+                                        text = when {
+                                            isBaiduFile -> "百"
+                                            is115File -> "115"
+                                            else -> "夸"
+                                        },
+                                        color = when {
+                                            isBaiduFile -> Color(0xFF86EFAC)
+                                            is115File -> Color(0xFF7DD3FC)
+                                            else -> ObsidianColors.Amber.copy(alpha = 0.85f)
+                                        },
                                         fontSize = 8.5.sp,
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier
@@ -883,7 +960,7 @@ private fun DetailEpisodesAndFiles(
         // Movie file version list (supports merged Quark + 115 versions)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = if (item.hasMultipleProviders) "双网盘片源版本" else "视频文件",
+                text = if (item.hasMultipleProviders) "多网盘片源版本" else "视频文件",
                 color = ObsidianColors.TextPrimary,
                 style = MaterialTheme.typography.titleLarge
             )
@@ -894,6 +971,7 @@ private fun DetailEpisodesAndFiles(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             displayFiles.forEachIndexed { idx, file ->
                 val is115File = file.provider.equals("115", ignoreCase = true)
+                val isBaiduFile = file.provider.equals("baidu", ignoreCase = true)
                 val rowInteraction = remember { MutableInteractionSource() }
                 val rowHovered by rowInteraction.collectIsHoveredAsState()
                 val rowFocused by rowInteraction.collectIsFocusedAsState()
@@ -956,7 +1034,11 @@ private fun DetailEpisodesAndFiles(
                             Icon(
                                 Icons.Rounded.VideoFile,
                                 null,
-                                tint = if (is115File) Color(0xFF38BDF8) else ObsidianColors.Amber,
+                                tint = when {
+                                    isBaiduFile -> Color(0xFF34D399)
+                                    is115File -> Color(0xFF38BDF8)
+                                    else -> ObsidianColors.Amber
+                                },
                                 modifier = Modifier.size(24.dp)
                             )
                             Spacer(Modifier.width(12.dp))
@@ -965,16 +1047,30 @@ private fun DetailEpisodesAndFiles(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    if (item.hasMultipleProviders || is115File) {
+                                    if (item.hasMultipleProviders || is115File || isBaiduFile) {
                                         Box(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(5.dp))
-                                                .background(if (is115File) Color(0xFF102A43) else ObsidianColors.AmberDim)
+                                                .background(
+                                                    when {
+                                                        isBaiduFile -> Color(0xFF0F2A1D)
+                                                        is115File -> Color(0xFF102A43)
+                                                        else -> ObsidianColors.AmberDim
+                                                    }
+                                                )
                                                 .padding(horizontal = 6.dp, vertical = 1.dp)
                                         ) {
                                             Text(
-                                                text = if (is115File) "115" else "夸克",
-                                                color = if (is115File) Color(0xFF7DD3FC) else ObsidianColors.AmberBright,
+                                                text = when {
+                                                    isBaiduFile -> "百度"
+                                                    is115File -> "115"
+                                                    else -> "夸克"
+                                                },
+                                                color = when {
+                                                    isBaiduFile -> Color(0xFF86EFAC)
+                                                    is115File -> Color(0xFF7DD3FC)
+                                                    else -> ObsidianColors.AmberBright
+                                                },
                                                 fontSize = 10.sp,
                                                 fontWeight = FontWeight.Bold
                                             )
@@ -996,9 +1092,12 @@ private fun DetailEpisodesAndFiles(
                                         formatFileSize(file.size).ifBlank { null }
                                     ).joinToString(" · "),
                                     color = ObsidianColors.TextMuted,
-                                    style = MaterialTheme.typography.labelSmall
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
+                            Spacer(Modifier.width(8.dp))
                             Icon(Icons.Rounded.PlayArrow, null, tint = ObsidianColors.Amber)
                         }
                     }
@@ -1031,6 +1130,13 @@ private fun DetailEpisodesAndFiles(
                     overflow = TextOverflow.Ellipsis
                 )
             }
+            if (item.subtitles.size > 5) {
+                Text(
+                    text = "… 还有 ${item.subtitles.size - 5} 条备用字幕（播放时可在字幕菜单切换）",
+                    color = ObsidianColors.TextMuted,
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
         }
     }
 }
@@ -1055,12 +1161,21 @@ private fun FileInspectDialog(
             border = BorderStroke(1.dp, ObsidianColors.Border),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier
+                    .padding(20.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Text("视频文件详情", color = ObsidianColors.TextPrimary, style = MaterialTheme.typography.titleLarge)
                 Text(file.name, color = ObsidianColors.AmberBright, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                 val pathStr = file.path.ifBlank { item.sourcePath }.ifBlank { "/" }
                 Text("网盘路径：$pathStr", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
-                val provStr = if (file.provider.equals("115", true)) "115 网盘" else "夸克网盘"
+                val provStr = when {
+                    file.provider.equals("115", true) -> "115 网盘"
+                    file.provider.equals("baidu", true) -> "百度网盘"
+                    else -> "夸克网盘"
+                }
                 val metaParts = listOfNotNull(
                     provStr,
                     file.ext.uppercase().ifBlank { null },
@@ -1070,7 +1185,11 @@ private fun FileInspectDialog(
                 Text("规格：$metaParts", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelMedium)
 
                 Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     OutlinedButton(
                         onClick = {
                             clipboard.setText(AnnotatedString(file.name))
@@ -1078,27 +1197,30 @@ private fun FileInspectDialog(
                         },
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, ObsidianColors.Border),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
-                        Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(16.dp), tint = ObsidianColors.TextPrimary)
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (copied) "已复制" else "复制名", color = ObsidianColors.TextPrimary)
+                        Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(15.dp), tint = ObsidianColors.TextPrimary)
+                        Spacer(Modifier.width(3.dp))
+                        Text(if (copied) "已复制" else "复制名", color = ObsidianColors.TextPrimary, maxLines = 1, softWrap = false, fontSize = 12.sp)
                     }
                     OutlinedButton(
                         onClick = onPlayExternal,
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.5f)),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
-                        Text("外部播", color = ObsidianColors.AmberBright)
+                        Text("外部播", color = ObsidianColors.AmberBright, maxLines = 1, softWrap = false, fontSize = 12.sp)
                     }
                     Button(
                         onClick = onPlay,
                         colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Amber, contentColor = ObsidianColors.OnAmber),
                         shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
-                        Text("播放", fontWeight = FontWeight.Bold)
+                        Text("播放", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, fontSize = 12.sp)
                     }
                 }
             }
@@ -1311,7 +1433,6 @@ private fun MetadataRematchDialog(
                             labelColor = ObsidianColors.TextSecondary
                         )
                     )
-                    if (isTv) Spacer(Modifier.weight(1f))
                     OutlinedButton(
                         enabled = query.isNotBlank() && canSubmit,
                         onClick = {
@@ -1478,26 +1599,28 @@ private fun MetadataRematchDialog(
                         }
                     }
                     results.isEmpty() -> {
-                        Box(modifier = Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
-                            Text("未找到海报结果，可精简片名重试，或点击「仅保存片名」直接锁定", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.bodySmall)
+                        Box(modifier = Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
+                            Text("未找到海报结果，可精简片名重试，或点击「保存自定义并锁定」", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                     else -> {
-                        LazyColumn(
+                        Column(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 180.dp, max = if (isTv) 340.dp else 420.dp)
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            items(results, key = { "${it.source}_${it.id}_${it.title}" }) { r ->
+                            results.take(15).forEach { r ->
                                 val isApplying = applyingId == r.id
                                 Surface(
                                     enabled = canSubmit,
                                     onClick = {
                                         submit(r.id) {
-                                            val base = item.copy(kind = kind, manualLocked = true)
+                                            val base = item.copy(kind = kind, category = category, manualLocked = true)
                                             metadataService.applySearchResult(base, r)
-                                                .copy(kind = kind, manualLocked = true)
+                                                .copy(
+                                                    kind = kind,
+                                                    category = category.ifBlank { if (kind == "tv") "tv" else "movie" },
+                                                    manualLocked = true
+                                                )
                                         }
                                     },
                                     shape = RoundedCornerShape(12.dp),

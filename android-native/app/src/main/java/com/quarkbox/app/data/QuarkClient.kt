@@ -61,9 +61,17 @@ class QuarkClient(private val store: AppStore) {
     var cookie: String = store.config.cookies
         private set
 
+    @Volatile
+    private var allowCookiePersist: Boolean = true
+
+    @Volatile
+    private var authEpoch: Long = 0L
+
     fun hasCookie(): Boolean = cookie.contains("__puus=") || cookie.contains("__pus=")
 
     fun setCookie(newCookie: String, persist: Boolean = true) {
+        authEpoch++
+        allowCookiePersist = persist
         cookie = newCookie.trim()
         synchronized(cacheLock) {
             streamCache.clear()
@@ -81,7 +89,9 @@ class QuarkClient(private val store: AppStore) {
                 cookies = "",
                 user = null,
                 member = null,
-                scanRoots = it.scanRoots.filter { r -> r.provider.equals("115", ignoreCase = true) }
+                scanRoots = it.scanRoots.filter { r ->
+                    r.provider.isNotBlank() && !r.provider.equals("quark", ignoreCase = true)
+                }
             )
         }
     }
@@ -111,8 +121,9 @@ class QuarkClient(private val store: AppStore) {
     private fun stringifyCookieMap(map: Map<String, String>): String =
         map.entries.joinToString("; ") { "${it.key}=${it.value}" }
 
-    private fun captureSetCookies(headers: List<String>) {
+    private fun captureSetCookies(headers: List<String>, requestEpoch: Long) {
         if (headers.isEmpty()) return
+        if (requestEpoch != authEpoch || cookie.isBlank()) return
         val map = parseCookieMap(cookie)
         var changed = false
         for (raw in headers) {
@@ -129,7 +140,9 @@ class QuarkClient(private val store: AppStore) {
         }
         if (changed) {
             cookie = stringifyCookieMap(map)
-            store.updateConfig { it.copy(cookies = cookie) }
+            if (allowCookiePersist) {
+                store.updateConfig { it.copy(cookies = cookie) }
+            }
         }
     }
 
@@ -166,6 +179,7 @@ class QuarkClient(private val store: AppStore) {
             .header("Referer", "https://pan.quark.cn/")
             .header("Origin", "https://pan.quark.cn")
             .header("User-Agent", userAgent)
+        val reqEpoch = authEpoch
         if (cookie.isNotBlank()) reqBuilder.header("Cookie", cookie)
 
         if (method == "POST") {
@@ -182,7 +196,7 @@ class QuarkClient(private val store: AppStore) {
         }
 
         response.use { res ->
-            captureSetCookies(res.headers("Set-Cookie"))
+            captureSetCookies(res.headers("Set-Cookie"), reqEpoch)
             val text = res.body?.string().orEmpty()
             val json = runCatching {
                 if (text.isBlank()) JSONObject() else JSONObject(text)
@@ -244,6 +258,7 @@ class QuarkClient(private val store: AppStore) {
         store.updateConfig {
             it.copy(cookies = cookie, user = user, member = member)
         }
+        allowCookiePersist = true
         return user to member
     }
 

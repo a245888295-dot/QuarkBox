@@ -26,8 +26,10 @@ class AppStore(context: Context) {
     var config: AppConfig
         get() = _config.value
         set(value) {
-            _config.value = value
-            saveConfig(value)
+            synchronized(lock) {
+                _config.value = value
+                saveConfig(value)
+            }
         }
 
     private val _library = MutableStateFlow<List<MediaItem>>(emptyList())
@@ -102,10 +104,136 @@ class AppStore(context: Context) {
                 _progress.value = pNext
                 writeProgress(pNext)
             }
+            // Prune customFolders inside the SAME lock to eliminate TOCTOU with concurrent updates.
+            val now = System.currentTimeMillis()
+            val cfg = _config.value
+            if (cfg.customFolders.any { it.itemIds.contains(itemId) }) {
+                val nextCfg = cfg.copy(customFolders = cfg.customFolders.map { folder ->
+                    if (!folder.itemIds.contains(itemId)) folder
+                    else folder.copy(itemIds = folder.itemIds.filterNot { it == itemId }, updatedAt = now)
+                })
+                _config.value = nextCfg
+                writeConfigUnlocked(nextCfg)
+            }
         }
     }
 
+    /** Must be called while holding [lock]. */
+    private fun writeConfigUnlocked(cfg: AppConfig) {
+        saveConfig(cfg)
+    }
+
     fun findMediaItem(itemId: String): MediaItem? = _library.value.firstOrNull { it.id == itemId }
+
+    /* ==================== Custom Folders ==================== */
+
+    fun createCustomFolder(name: String): CustomFolder {
+        val cleanName = name.trim().ifBlank { "新建文件夹" }
+        val now = System.currentTimeMillis()
+        val id = "folder_${now}_${sha1Short("$cleanName:$now:${System.nanoTime()}", 8)}"
+        val folder = CustomFolder(id = id, name = cleanName, itemIds = emptyList(), createdAt = now, updatedAt = now)
+        updateConfig { it.copy(customFolders = it.customFolders + folder) }
+        return folder
+    }
+
+    fun renameCustomFolder(folderId: String, newName: String) {
+        val cleanName = newName.trim()
+        if (folderId.isBlank() || cleanName.isBlank()) return
+        val now = System.currentTimeMillis()
+        updateConfig { cfg ->
+            cfg.copy(customFolders = cfg.customFolders.map {
+                if (it.id == folderId) it.copy(name = cleanName, updatedAt = now) else it
+            })
+        }
+    }
+
+    fun deleteCustomFolder(folderId: String) {
+        if (folderId.isBlank()) return
+        val now = System.currentTimeMillis()
+        updateConfig { cfg ->
+            cfg.copy(
+                customFolders = cfg.customFolders.filterNot { it.id == folderId },
+                deletedCustomFolders = cfg.deletedCustomFolders + (folderId to now)
+            )
+        }
+    }
+
+    fun moveItemToCustomFolder(itemId: String, folderId: String) {
+        if (itemId.isBlank() || folderId.isBlank()) return
+        val now = System.currentTimeMillis()
+        updateConfig { cfg ->
+            if (cfg.customFolders.none { it.id == folderId }) return@updateConfig cfg
+            cfg.copy(customFolders = cfg.customFolders.map { folder ->
+                val alreadyInTarget = folder.id == folderId && folder.itemIds.contains(itemId)
+                if (alreadyInTarget) {
+                    folder
+                } else {
+                    val without = folder.itemIds.filterNot { it == itemId }
+                    when {
+                        folder.id == folderId -> folder.copy(itemIds = without + itemId, updatedAt = now)
+                        without.size != folder.itemIds.size -> folder.copy(itemIds = without, updatedAt = now)
+                        else -> folder
+                    }
+                }
+            })
+        }
+    }
+
+    /**
+     * Converts a read-only TMDB MovieCollection + optional newly dropped item into a persisted CustomFolder,
+     * preserving existing order (so the collection's first movie becomes the folder cover) and moving those
+     * items out of any other custom folders to maintain exclusivity.
+     */
+    fun adoptCollectionAsCustomFolder(name: String, itemIds: List<String>): CustomFolder {
+        val cleanName = name.trim().ifBlank { "新建文件夹" }
+        val distinctIds = itemIds.filter { it.isNotBlank() }.distinct()
+        val moveSet = distinctIds.toSet()
+        val now = System.currentTimeMillis()
+        val id = "folder_${now}_${sha1Short("$cleanName:$now:${System.nanoTime()}", 8)}"
+        val created = CustomFolder(id = id, name = cleanName, itemIds = distinctIds, createdAt = now, updatedAt = now)
+        updateConfig { cfg ->
+            val cleaned = cfg.customFolders.map { folder ->
+                val remaining = folder.itemIds.filterNot { it in moveSet }
+                if (remaining.size == folder.itemIds.size) folder
+                else folder.copy(itemIds = remaining, updatedAt = now)
+            }
+            cfg.copy(customFolders = cleaned + created)
+        }
+        return created
+    }
+
+    fun removeItemFromCustomFolder(itemId: String, folderId: String) {
+        if (itemId.isBlank() || folderId.isBlank()) return
+        val now = System.currentTimeMillis()
+        updateConfig { cfg ->
+            cfg.copy(customFolders = cfg.customFolders.map { folder ->
+                if (folder.id != folderId) folder
+                else {
+                    val without = folder.itemIds.filterNot { it == itemId }
+                    if (without.size == folder.itemIds.size) folder
+                    else folder.copy(itemIds = without, updatedAt = now)
+                }
+            })
+        }
+    }
+
+    fun getFolderCoverItem(folder: CustomFolder): MediaItem? {
+        if (folder.itemIds.isEmpty()) return null
+        val byId = _library.value.associateBy { it.id }
+        return folder.itemIds.firstNotNullOfOrNull { byId[it] }
+    }
+
+    /* ==================== Duplicate Platform Choices ==================== */
+
+    fun updateDuplicatePlatformChoices(choices: Map<String, String>, persistMemory: Boolean) {
+        updateConfig { cfg ->
+            cfg.copy(duplicatePlatformChoices = if (persistMemory) choices.toMap() else cfg.duplicatePlatformChoices)
+        }
+    }
+
+    fun clearDuplicatePlatformChoices() {
+        updateConfig { it.copy(duplicatePlatformChoices = emptyMap()) }
+    }
 
     fun saveProgress(entry: WatchProgress) {
         synchronized(lock) {
@@ -200,6 +328,9 @@ class AppStore(context: Context) {
             cookies115 = o.optString("cookies115", ""),
             user115 = QuarkUser.fromJson(o.optJSONObject("user115")),
             member115 = QuarkMember.fromJson(o.optJSONObject("member115")),
+            cookiesBaidu = o.optString("cookiesBaidu", ""),
+            userBaidu = QuarkUser.fromJson(o.optJSONObject("userBaidu")),
+            memberBaidu = QuarkMember.fromJson(o.optJSONObject("memberBaidu")),
             scanRoots = roots,
             autoMatch = o.optBoolean("autoMatch", true),
             smartIntentFilter = o.optBoolean("smartIntentFilter", true),
@@ -210,8 +341,44 @@ class AppStore(context: Context) {
             tmdbImageBase = o.optString("tmdbImageBase", "https://image.tmdb.org/t/p/w500").ifBlank { "https://image.tmdb.org/t/p/w500" },
             preferTmdbScraper = o.optBoolean("preferTmdbScraper", true),
             autoCloudSync = o.optBoolean("autoCloudSync", true),
-            lastCloudSyncAt = o.optLong("lastCloudSyncAt", 0L)
+            lastCloudSyncAt = o.optLong("lastCloudSyncAt", 0L),
+            duplicatePlatformChoices = readStringMap(o.optJSONObject("duplicatePlatformChoices")),
+            customFolders = readCustomFolders(o.optJSONArray("customFolders")),
+            deletedCustomFolders = readLongMap(o.optJSONObject("deletedCustomFolders"))
         )
+    }
+
+    private fun readLongMap(o: JSONObject?): Map<String, Long> {
+        if (o == null) return emptyMap()
+        val out = LinkedHashMap<String, Long>()
+        val keys = o.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = o.optLong(k, 0L)
+            if (k.isNotBlank() && v > 0L) out[k] = v
+        }
+        return out
+    }
+
+    private fun readStringMap(o: JSONObject?): Map<String, String> {
+        if (o == null) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        val keys = o.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = o.optString(k, "")
+            if (k.isNotBlank() && v.isNotBlank()) out[k] = v
+        }
+        return out
+    }
+
+    private fun readCustomFolders(arr: JSONArray?): List<CustomFolder> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { add(CustomFolder.fromJson(it)) }
+            }
+        }
     }
 
     private fun saveConfig(cfg: AppConfig) {
@@ -222,6 +389,9 @@ class AppStore(context: Context) {
             put("cookies115", cfg.cookies115)
             if (cfg.user115 != null) put("user115", cfg.user115.toJson())
             if (cfg.member115 != null) put("member115", cfg.member115.toJson())
+            put("cookiesBaidu", cfg.cookiesBaidu)
+            if (cfg.userBaidu != null) put("userBaidu", cfg.userBaidu.toJson())
+            if (cfg.memberBaidu != null) put("memberBaidu", cfg.memberBaidu.toJson())
             put("scanRoots", JSONArray().apply { cfg.scanRoots.forEach { put(it.toJson()) } })
             put("autoMatch", cfg.autoMatch)
             put("smartIntentFilter", cfg.smartIntentFilter)
@@ -233,6 +403,13 @@ class AppStore(context: Context) {
             put("preferTmdbScraper", cfg.preferTmdbScraper)
             put("autoCloudSync", cfg.autoCloudSync)
             put("lastCloudSyncAt", cfg.lastCloudSyncAt)
+            put("duplicatePlatformChoices", JSONObject().apply {
+                cfg.duplicatePlatformChoices.forEach { (k, v) -> put(k, v) }
+            })
+            put("customFolders", JSONArray().apply { cfg.customFolders.forEach { put(it.toJson()) } })
+            put("deletedCustomFolders", JSONObject().apply {
+                cfg.deletedCustomFolders.forEach { (k, v) -> put(k, v) }
+            })
         }
         writeAtomic(configFile, o.toString())
     }
@@ -282,12 +459,35 @@ class AppStore(context: Context) {
     }.getOrNull()
 
     private fun writeAtomic(file: File, content: String) {
-        runCatching {
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        val bak = File(file.parentFile, "${file.name}.bak")
+        try {
             file.parentFile?.mkdirs()
-            val tmp = File(file.parentFile, "${file.name}.tmp")
             tmp.writeText(content, Charsets.UTF_8)
-            if (file.exists()) file.delete()
-            tmp.renameTo(file)
+            if (content.isNotEmpty() && tmp.length() <= 0L) {
+                throw IllegalStateException("临时文件写入为空: ${tmp.name}")
+            }
+            if (file.exists()) {
+                if (bak.exists()) bak.delete()
+                if (!file.renameTo(bak)) {
+                    // Fallback: copy existing file to backup before replacing.
+                    bak.writeBytes(file.readBytes())
+                }
+            }
+            if (!tmp.renameTo(file)) {
+                // Rename failed (e.g. cross-device/locked): fall back to direct write, then clean tmp.
+                file.writeText(content, Charsets.UTF_8)
+                tmp.delete()
+            }
+            if (bak.exists()) bak.delete()
+        } catch (e: Exception) {
+            android.util.Log.w("AppStore", "writeAtomic failed for ${file.name}: ${e.message}")
+            runCatching {
+                if (!file.exists() && bak.exists()) {
+                    if (!bak.renameTo(file)) file.writeBytes(bak.readBytes())
+                }
+                tmp.delete()
+            }
         }
     }
 

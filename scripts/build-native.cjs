@@ -22,7 +22,7 @@ const NATIVE_DIR = path.join(ROOT, 'native');
 const OUT_ROOT = path.join(ROOT, 'release');
 const STAGE = path.join(OUT_ROOT, 'QuarkBox-Native');
 const STAGE_NAME = 'QuarkBox-Native';
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 
 const FW_DIR = path.join(
   process.env.SystemRoot || 'C:\\Windows',
@@ -88,9 +88,9 @@ function main() {
   const assemblyInfoPath = path.join(os.tmpdir(), 'QuarkBox.AssemblyInfo.' + process.pid + '.cs');
   const assemblyInfo = [
     'using System.Reflection;',
-    '[assembly: AssemblyVersion("2.1.0.0")]',
-    '[assembly: AssemblyFileVersion("2.1.0.0")]',
-    '[assembly: AssemblyInformationalVersion("2.1.0")]'
+    '[assembly: AssemblyVersion("2.2.0.0")]',
+    '[assembly: AssemblyFileVersion("2.2.0.0")]',
+    '[assembly: AssemblyInformationalVersion("2.2.0")]'
   ].join('\r\n') + '\r\n';
   fs.writeFileSync(assemblyInfoPath, assemblyInfo, 'utf8');
   const args = [
@@ -142,22 +142,23 @@ function main() {
   }
 
   // 写入简洁说明
-  const readme = `QuarkBox ${VERSION} · 纯原生双网盘私人影院（Windows x64）
+  const readme = `QuarkBox ${VERSION} · 纯原生三网盘私人影院（Windows x64）
 
-架构与 v2.1.0 核心特性
+架构与 v2.2.0 核心特性
 ----------------------
 - 100% 原生 Windows 应用（WPF DirectX 界面 + libmpv 硬件解码引擎），零浏览器内核、零 Node.js
-- 夸克网盘 + 115 网盘双云深度联动，同片跨云自动合并去重，详情页一键切换片源
+- 夸克网盘 + 115 网盘 + 百度网盘三云深度联动，支持同片跨云去重与同步选择弹窗、详情页一键切换片源
+- 「自设计私人影院」自定义文件夹与拖拽整理模式：自由新建文件夹、拖拽/点选归类影片与系列合集，封面自动继承
 - 内置 LocalStreamProxy 多线程有界分片加速引擎，攻克原画直链限速瓶颈，流畅直出 4K HDR / 杜比视界
 - 实时视频参数与码率监控 HUD（按 I 键开关）+ 亮度/对比度/饱和度/伽马与画面比例调节
-- 原生 libass + PGS/VobSub 全能字幕渲染（外挂自动防乱码 + MKV/MP4 内嵌无缝切换）
+- 原生 libass + PGS/VobSub 全能字幕渲染（外挂字幕自由拖动 + MKV/MP4 内嵌无缝切换）
 - 支持文件夹名增强刮削 + 本地防和谐手动改名与永久锁定
 
 使用方式
 --------
 1. 解压压缩包到任意文件夹（例如 D:\\QuarkBox）
 2. 双击 QuarkBox.exe
-3. 手机夸克 / 115 App 扫码登录即可自动构建私人海报墙
+3. 手机夸克 / 115 / 百度网盘 App 扫码或 Cookie 登录即可自动构建私人海报墙
 
 快捷键（播放时）
 ----------------

@@ -1,12 +1,12 @@
-# QuarkBox · 纯原生全平台双网盘私人影院（夸克 + 115）
+# QuarkBox · 纯原生全平台三网盘私人影院（夸克 + 115 + 百度）
 
 <p align="center">
-  <strong>零中转服务器 · 零浏览器内核 · 100% 纯原生全平台（Windows / macOS / Android &amp; Android TV / iOS &amp; iPadOS）</strong><br/>
-  直连你的夸克网盘与 115 网盘，自动跨云同片合并与极速并发刮削，内置 88VIP 深缓冲多线程原画加速引擎、智能单字幕与自由拖动、实时码率 HUD、跨端片库同步，以及投影仪/电视遥控器大屏全适配。
+  <strong>零中转服务器 · 零浏览器内核 · 100% 纯原生全平台（Windows / Android &amp; Android TV / macOS / iOS &amp; iPadOS）</strong><br/>
+  直连你的夸克网盘、115 网盘与百度网盘，自动跨云同片去重与极速并发刮削，支持「自设计私人影院」拖拽整理文件夹、88VIP 深缓冲多线程原画加速、智能单字幕与自由拖动、实时码率 HUD、跨端片库同步，以及投影仪/电视遥控器大屏全适配。
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.1.0-F5B547?style=flat-square" alt="v2.1.0" />
+  <img src="https://img.shields.io/badge/Version-v2.2.0-F5B547?style=flat-square" alt="v2.2.0" />
   <img src="https://img.shields.io/badge/Windows-WPF%20%2B%20libmpv-0078D6?style=flat-square&logo=windows" alt="Windows" />
   <img src="https://img.shields.io/badge/macOS-SwiftUI%20%2B%20libmpv%20(arm64)-000000?style=flat-square&logo=apple" alt="macOS" />
   <img src="https://img.shields.io/badge/Android%20%2F%20TV-Compose%20%2B%20Media3-3DDC84?style=flat-square&logo=android" alt="Android / TV" />
@@ -15,15 +15,24 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/hongyanmo/QuarkBox/releases/tag/v2.1.0">下载 v2.1.0 正式版</a> ·
-  <a href="CHANGELOG.md">完整更新日志 (v2.0.0 → v2.1.0)</a>
+  <a href="https://github.com/hongyanmo/QuarkBox/releases/tag/v2.2.0">下载 v2.2.0 正式版</a> ·
+  <a href="CHANGELOG.md">完整更新日志 (v2.1.0 → v2.2.0)</a>
 </p>
 
 ---
 
-## v2.1.0 重磅更新亮点（对比 v2.0.0）
+## v2.2.0 重磅更新亮点（加入百度网盘 / 跨云去重 / 自设计私人影院）
 
-`v2.1.0` 围绕真实高码率观影、客厅大屏遥控器交互与四端一致性进行了深度重构（详见 [CHANGELOG.md](CHANGELOG.md)）：
+`v2.2.0` 正式将三网盘联动与私人影院自定义排版带入 Windows 与 Android / Android TV 原生端（详见 [CHANGELOG.md](CHANGELOG.md)；macOS / iOS 端仍保持 `v2.1.0`）：
+
+- **新增百度网盘接入（夸克 + 115 + 百度三网盘共墙）**：支持百度网盘扫码/网页/Cookie 登录、目录浏览与扫描根设置、原画直链与转码播放、`LocalStreamProxy` 代理加速、字幕检索及外部播放器直传，且退出单一网盘不会误清其余网盘配置与 Cookie。
+- **跨云重复资源同步选择弹窗**：三网盘同片同步时自动识别跨平台重复资源，弹出平台选择弹窗让用户决定保留哪一平台，并持久化选择偏好，片库告别重复海报卡片。
+- **「自设计私人影院」自定义文件夹与拖拽整理**：一键进入设计模式，顶部吸顶文件夹拖放坞支持 `+ 新建文件夹`、拖拽归类影片或直接拖入已有 TMDB 系列合集自动转化，文件夹自动继承首部影片封面，并可随时移出/重命名/删除及跨端安全同步。
+- **全端视觉与交互细节修复**：重构 Android 窄屏双行筛选栏、修复卡片角标与按钮遮挡、固定选文件夹弹窗底部新建操作栏、优化 Windows 工具栏宽度与底部 Toast 位置及中文输入法回车处理。
+
+## v2.1.0 核心基础能力（已完整继承）
+
+`v2.1.0` 围绕真实高码率观影、客厅大屏遥控器交互与四端一致性奠定了稳定基座（详见 [CHANGELOG.md](CHANGELOG.md)）：
 
 - **88VIP 原画直链深缓冲与防限流**：Android 新增 `288MB`、macOS/Windows 新增 `384MB` 分片磁盘缓冲池 + `96MB~192MB` 动态链式预读；全面支持服务端 `Retry-After`（≥20s 保底冷却与降并发至 2）和严格 HTTP `206` / `Content-Range` 校验，攻克限流下的 15s~30s 断流卡顿与 Android 4K 原盘 OOM。
 - **智能单字幕与外挂字幕自由拖动**：四级唯一优先级链路（中文内嵌 → 全目录精准分集字幕 → `HardsubDetector` 硬字幕识别 → 迅雷在线字幕时间轴探针），杜绝切清晰度/切集后的双字幕叠字；**Windows / Android 手机平板 / macOS / iOS** 支持长按自由拖动外挂字幕与双击复位（含 `.ass/.ssa` 原样渲染与零黑底，**Android TV 遥控模式保持关闭**）。
@@ -36,19 +45,19 @@
 
 ## 核心特性总览
 
-### 1. 全平台纯原生架构（统一版本号 `v2.1.0`）
+### 1. 全平台纯原生架构（Windows / Android & TV 升级至 `v2.2.0`）
 彻底告别 Electron、WebView 与后台常驻服务，四端全部采用操作系统原生 UI 与硬件解码管线：
 
-| 平台 | 技术栈 | 视频解码与加速引擎 | 统一版本 |
+| 平台 | 技术栈 | 视频解码与加速引擎 | 当前版本 |
 |---|---|---|---|
-| **Windows (x64)** | C# WPF (DirectX) | 原生 `libmpv-2.dll`（`gpu-next`/`libplacebo` + `512MiB` 缓存 + `LocalStreamProxy` `384MB` 磁盘池） | `v2.1.0` |
+| **Windows (x64)** | C# WPF (DirectX) | 原生 `libmpv-2.dll`（`gpu-next`/`libplacebo` + `512MiB` 缓存 + `LocalStreamProxy` `384MB` 磁盘池） | `v2.2.0` |
+| **Android / Android TV & 投影仪** | Kotlin + Jetpack Compose | Media3 + `FFmpegAudioRenderer` + `LocalStreamProxy` `288MB` 磁盘池 + `TvFocusComponents` | `v2.2.0` |
 | **macOS (Apple Silicon M1–M4)** | SwiftUI + AppKit + `QuarkBoxCore` | 原生 `libmpv.2.dylib`（VideoToolbox 硬解 + `LocalStreamProxy` `384MB` 磁盘池） | `v2.1.0` |
-| **Android / Android TV & 投影仪** | Kotlin + Jetpack Compose | Media3 + `FFmpegAudioRenderer` + `LocalStreamProxy` `288MB` 磁盘池 + `TvFocusComponents` | `v2.1.0` |
 | **iOS / iPadOS (16+)** | SwiftUI + AVKit + `QuarkBoxCore` | Apple VideoToolbox (`AVPlayer`) + `LocalStreamProxy` + Infuse/VidHub/VLC 代理唤起 | `v2.1.0` |
 
-### 2. 夸克 + 115 双网盘深度联动 & 跨云同片智能合并
-- **双云盘同库共存**：四端全面支持 **夸克网盘** 与 **115 网盘**（扫码登录 / 网页登录 / Cookie 登录），可自由勾选双云目录同步入库，支持原子同步网盘鉴权 `RefreshAuth`。
-- **跨云同片自动合并（拒绝重复卡片）**：当同一部电影或同一套剧集同时存在于夸克网盘与 115 网盘时，QuarkBox 自动将其合并为**唯一一张海报卡片**，打上「夸克 · 115」双源徽标；进入详情页后可按「全部 / 夸克 / 115」自由切换播放通道，多季剧集同集自动择优去重。
+### 2. 夸克 + 115 + 百度三网盘深度联动 & 跨云同片智能去重
+- **三云盘同库共存**：Windows 与 Android / TV 全面支持 **夸克网盘**、**115 网盘** 与 **百度网盘**（扫码登录 / 网页登录 / Cookie 登录），可自由勾选多云目录同步入库（macOS / iOS 现阶段支持夸克 + 115 双网盘）。
+- **跨云同片自动合并与选择弹窗**：当同一部电影或同一套剧集同时存在于夸克、115 或百度网盘时，同步阶段自动检测冲突并弹出平台选择弹窗，指定主平台后片库合并去重；进入详情页后仍支持自由切换片源或版本。
 
 ### 3. 内置 `LocalStreamProxy` 深缓冲多线程分片加速引擎
 - **突破单连接与 88VIP 限流**：全平台内置零权限本地多线程分片加速代理，结合 `288MB`–`384MB` 磁盘分片缓冲池、`96MB`–`192MB`（macOS 最高 `224MB`）动态链式预读、首包快速起播、文件尾 Cues 瞬间定位、`Retry-After` 智能冷却降并发，以及严格 HTTP `206`/`Content-Range` 与 4K OOM 防护，让高码率原画 MKV / MP4 告别缓冲转圈。
@@ -72,16 +81,16 @@
 
 ---
 
-## 下载安装（v2.1.0）
+## 下载安装（v2.2.0）
 
-请前往 [GitHub Releases v2.1.0](https://github.com/hongyanmo/QuarkBox/releases/tag/v2.1.0) 获取对应平台产物：
+请前往 [GitHub Releases v2.2.0](https://github.com/hongyanmo/QuarkBox/releases/tag/v2.2.0) 获取最新版客户端（Apple 端暂保持 [`v2.1.0`](https://github.com/hongyanmo/QuarkBox/releases/tag/v2.1.0)）：
 
 | 平台 | 发布包 / 格式 | 获取方式与说明 |
 |---|---|---|
-| **Windows (x64)** | `QuarkBox-Windows-x64-Native-v2.1.0.zip` | 解压即用（已含 UTF-8 说明文档与 `2.1.0.0` 文件版本元数据） |
-| **Android / Android TV** | `QuarkBox-Android-TV-Native-v2.1.0.apk` | 已签名通用 APK（单包同时适配手机 / 平板 / 电视与投影仪） |
-| **iOS / iPadOS (16+)** | `QuarkBox-iOS-Native-v2.1.0.ipa` | 需在 macOS + Xcode 环境下构建/通过 Apple CI 工作流产出自签 `.ipa` |
-| **macOS (Apple Silicon)** | `QuarkBox-macOS-arm64-Native-v2.1.0.dmg` | 需在 Apple Silicon Mac 上运行 `./build-macos.sh` 或通过 Apple CI 构建 |
+| **Windows (x64)** | `QuarkBox-Windows-x64-Native-v2.2.0.zip` | **v2.2.0 最新版**，解压即用（含 UTF-8 说明文档与 `2.2.0.0` 文件版本元数据） |
+| **Android / Android TV** | `QuarkBox-Android-TV-Native-v2.2.0.apk` | **v2.2.0 最新版**，已签名通用 APK（单包同时适配手机 / 平板 / 电视与投影仪） |
+| **iOS / iPadOS (16+)** | `QuarkBox-iOS-Native-v2.1.0.ipa` | 暂保持 `v2.1.0`，需在 macOS + Xcode 环境下构建或侧载 |
+| **macOS (Apple Silicon)** | `QuarkBox-macOS-arm64-Native-v2.1.0.dmg` | 暂保持 `v2.1.0`，需在 Apple Silicon Mac 上运行 `./build-macos.sh` 构建 |
 
 ---
 
@@ -115,8 +124,8 @@ QuarkBox/
 │   ├── pack-mac-native-src.cjs # macOS 源码打包脚本（保留 Unix LF 与可执行权限）
 │   ├── pack-ios-native-src.cjs # iOS 源码打包脚本（保留 Unix LF 与可执行权限）
 │   └── mac-zip.cjs
-├── release-manifest.json       # 应用内更新清单（v2.1.0 多端下载源与文件大小索引）
-├── CHANGELOG.md                # v2.0.0 → v2.1.0 完整更新日志
+├── release-manifest.json       # 应用内更新清单（v2.2.0 多端下载源与文件大小索引）
+├── CHANGELOG.md                # 完整版本更新日志（含 v2.1.0 → v2.2.0）
 └── LICENSE
 ```
 
@@ -131,7 +140,7 @@ QuarkBox/
    ```bash
    node scripts/build-native.cjs
    ```
-3. 构建产物位于 `release/QuarkBox-Native/QuarkBox.exe` 与纯净分发包 `release/QuarkBox-2.1.0-win-x64-native.zip`。
+3. 构建产物位于 `release/QuarkBox-Native/QuarkBox.exe` 与纯净分发包 `release/QuarkBox-2.2.0-win-x64-native.zip`。
 
 ### macOS（Apple Silicon M1–M4）
 在 Mac 上安装 Xcode Command Line Tools 与 Homebrew 后，直接双击 `macos/一键编译打包 QuarkBox.command`，或在终端运行：
@@ -180,7 +189,7 @@ chmod +x build-ios.sh
 
 ## 隐私与免责声明
 
-- **零中转服务器**：全部请求由本机客户端直连夸克 / 115 官方接口，所有 Cookie、片库索引、海报缓存与观看进度均**仅存储在本地设备**；云同步与局域网同步导出亦严格剔除一切鉴权 Cookie 与本地路径。
+- **零中转服务器**：全部请求由本机客户端直连夸克 / 115 / 百度官方接口，所有 Cookie、片库索引、海报缓存与观看进度均**仅存储在本地设备**；云同步与局域网同步导出亦严格剔除一切鉴权 Cookie 与本地路径。
 - 本项目仅供个人学习与管理自有网盘合法影视资料使用，不提供、不存储、不传播任何影视资源内容。请遵守相关法律法规与网盘服务条款。
 
 ## License

@@ -6,6 +6,7 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.quarkbox.app.data.AppStore
+import com.quarkbox.app.data.BaiduClient
 import com.quarkbox.app.data.LibraryScanner
 import com.quarkbox.app.data.LocalStreamProxy
 import com.quarkbox.app.data.MetadataService
@@ -24,6 +25,8 @@ class QuarkBoxApp : Application(), ImageLoaderFactory {
         private set
     lateinit var netdisk115Client: Netdisk115Client
         private set
+    lateinit var baiduClient: BaiduClient
+        private set
     lateinit var metadataService: MetadataService
         private set
     lateinit var scanner: LibraryScanner
@@ -37,8 +40,9 @@ class QuarkBoxApp : Application(), ImageLoaderFactory {
         store = AppStore(this)
         quarkClient = QuarkClient(store)
         netdisk115Client = Netdisk115Client(store)
+        baiduClient = BaiduClient(store)
         metadataService = MetadataService(store)
-        scanner = LibraryScanner(store, quarkClient, netdisk115Client, metadataService)
+        scanner = LibraryScanner(store, quarkClient, netdisk115Client, metadataService, baiduClient)
     }
 
     override fun newImageLoader(): ImageLoader {

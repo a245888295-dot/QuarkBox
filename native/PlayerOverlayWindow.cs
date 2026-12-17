@@ -26,6 +26,7 @@ namespace QuarkBoxNative
         private readonly AppStore _store;
         private readonly QuarkClient _quark;
         private readonly Netdisk115Client _net115;
+        private readonly BaiduClient _baidu;
         private readonly MpvVideoHost _mpv;
         private readonly Action _onCloseRequested;
         private readonly Action _onToggleFullscreen;
@@ -169,12 +170,14 @@ namespace QuarkBoxNative
             Action onToggleFullscreen,
             Func<bool> isFullscreen,
             Netdisk115Client net115 = null,
-            Action<MediaItem, MediaFile> onPlayExternal = null)
+            Action<MediaItem, MediaFile> onPlayExternal = null,
+            BaiduClient baidu = null)
         {
             Owner = owner;
             _store = store;
             _quark = quark;
             _net115 = net115;
+            _baidu = baidu;
             _mpv = mpv;
             _onCloseRequested = onCloseRequested;
             _onToggleFullscreen = onToggleFullscreen;
@@ -1242,6 +1245,13 @@ namespace QuarkBoxNative
             return _item != null && string.Equals(_item.Provider, "115", StringComparison.OrdinalIgnoreCase);
         }
 
+        private bool IsBaiduCurrent()
+        {
+            if (_file != null && !string.IsNullOrEmpty(_file.Provider))
+                return string.Equals(_file.Provider, "baidu", StringComparison.OrdinalIgnoreCase);
+            return _item != null && string.Equals(_item.Provider, "baidu", StringComparison.OrdinalIgnoreCase);
+        }
+
         private string ResolvePlayableUrl(VideoVariant variant)
         {
             if (variant == null || string.IsNullOrEmpty(variant.Url)) return "";
@@ -1260,6 +1270,13 @@ namespace QuarkBoxNative
                 rf = !string.IsNullOrEmpty(variant.Referer) ? variant.Referer : Netdisk115Client.REFERER_115;
                 orig = Netdisk115Client.ORIGIN_115;
             }
+            else if (IsBaiduCurrent())
+            {
+                ck = !string.IsNullOrEmpty(variant.Cookie) ? variant.Cookie : (_baidu != null ? _baidu.Cookie : "");
+                ua = !string.IsNullOrEmpty(variant.UserAgent) ? variant.UserAgent : BaiduClient.UA_BAIDU_DOWNLOAD;
+                rf = !string.IsNullOrEmpty(variant.Referer) ? variant.Referer : BaiduClient.REFERER_BAIDU;
+                orig = BaiduClient.ORIGIN_BAIDU;
+            }
             else
             {
                 ck = _quark != null ? _quark.Cookie : "";
@@ -1270,6 +1287,7 @@ namespace QuarkBoxNative
             long knownSize = variant.Size > 0 ? variant.Size : (_file != null ? _file.Size : 0);
             string ext = (_file != null && !string.IsNullOrEmpty(_file.Ext)) ? _file.Ext : "mkv";
             bool use115 = Is115Current();
+            bool useBaidu = IsBaiduCurrent();
             string refreshFid = _file != null ? _file.Fid : "";
             Func<CancellationToken, Task<string>> refreshCb = null;
             Func<CancellationToken, Task<Tuple<string, string>>> refreshAuthCb = null;
@@ -1285,6 +1303,33 @@ namespace QuarkBoxNative
                     refreshAuthCb = async delegate(CancellationToken ct)
                     {
                         return await _net115.GetDownloadUrlWithCookieAsync(refreshFid, true, ct).ConfigureAwait(false);
+                    };
+                }
+                else if (useBaidu && _baidu != null)
+                {
+                    string bdPath = _file != null ? (!string.IsNullOrEmpty(_file.Path) ? _file.Path : _file.PickCode) : "";
+                    refreshCb = async delegate(CancellationToken ct)
+                    {
+                        try
+                        {
+                            var r = await _baidu.GetPlayStreamAsync(refreshFid, bdPath, "original", true, ct).ConfigureAwait(false);
+                            if (r == null || r.All == null) return null;
+                            var v = r.All.Find(delegate(VideoVariant x) { return x.IsOriginal || string.Equals(x.Resolution, "original", StringComparison.OrdinalIgnoreCase) || string.Equals(x.Resolution, "raw", StringComparison.OrdinalIgnoreCase); });
+                            return v != null ? v.Url : null;
+                        }
+                        catch { return null; }
+                    };
+                    refreshAuthCb = async delegate(CancellationToken ct)
+                    {
+                        try
+                        {
+                            var r = await _baidu.GetPlayStreamAsync(refreshFid, bdPath, "original", true, ct).ConfigureAwait(false);
+                            if (r == null || r.All == null) return null;
+                            var v = r.All.Find(delegate(VideoVariant x) { return x.IsOriginal || string.Equals(x.Resolution, "original", StringComparison.OrdinalIgnoreCase) || string.Equals(x.Resolution, "raw", StringComparison.OrdinalIgnoreCase); });
+                            if (v == null || string.IsNullOrEmpty(v.Url)) return null;
+                            return Tuple.Create(v.Url, !string.IsNullOrEmpty(v.Cookie) ? v.Cookie : _baidu.Cookie);
+                        }
+                        catch { return null; }
                     };
                 }
                 else if (_quark != null)
@@ -1331,6 +1376,16 @@ namespace QuarkBoxNative
                 string rf = (_currentVariant != null && !string.IsNullOrEmpty(_currentVariant.Referer))
                     ? _currentVariant.Referer : Netdisk115Client.REFERER_115;
                 _mpv.SetCookieHeaders(ck, rf, Netdisk115Client.ORIGIN_115, ua);
+            }
+            else if (IsBaiduCurrent())
+            {
+                string ck = (_currentVariant != null && !string.IsNullOrEmpty(_currentVariant.Cookie))
+                    ? _currentVariant.Cookie : (_baidu != null ? _baidu.Cookie : "");
+                string ua = (_currentVariant != null && !string.IsNullOrEmpty(_currentVariant.UserAgent))
+                    ? _currentVariant.UserAgent : BaiduClient.UA_BAIDU_DOWNLOAD;
+                string rf = (_currentVariant != null && !string.IsNullOrEmpty(_currentVariant.Referer))
+                    ? _currentVariant.Referer : BaiduClient.REFERER_BAIDU;
+                _mpv.SetCookieHeaders(ck, rf, BaiduClient.ORIGIN_BAIDU, ua);
             }
             else
             {
@@ -1714,7 +1769,7 @@ namespace QuarkBoxNative
         {
             int gen = ++_loadGeneration;
             _errorOverlay.Visibility = Visibility.Collapsed;
-            ShowLoading(Is115Current() ? "正在从 115 获取高清视频流…" : "正在获取高清视频流…");
+            ShowLoading(Is115Current() ? "正在从 115 获取高清视频流…" : (IsBaiduCurrent() ? "正在从百度网盘获取高清视频流…" : "正在获取高清视频流…"));
 
             try
             {
@@ -1722,6 +1777,12 @@ namespace QuarkBoxNative
                 if (Is115Current() && _net115 != null)
                 {
                     _streamInfo = await _net115.GetPlayStreamAsync(_file.Fid, prefRes, forceRefresh);
+                    if (gen != _loadGeneration) return;
+                }
+                else if (IsBaiduCurrent() && _baidu != null)
+                {
+                    string bdPath = !string.IsNullOrEmpty(_file.Path) ? _file.Path : _file.PickCode;
+                    _streamInfo = await _baidu.GetPlayStreamAsync(_file.Fid, bdPath, prefRes, forceRefresh);
                     if (gen != _loadGeneration) return;
                 }
                 else
@@ -1806,9 +1867,13 @@ namespace QuarkBoxNative
             int rev = _subtitleRevision;
             try
             {
-                string localPath = (sub.Provider == "115" && _net115 != null)
-                    ? await _net115.DownloadSubtitleToLocalAsync(sub)
-                    : await _quark.DownloadSubtitleToLocalAsync(sub);
+                string localPath;
+                if (string.Equals(sub.Provider, "baidu", StringComparison.OrdinalIgnoreCase) && _baidu != null)
+                    localPath = await _baidu.DownloadSubtitleToLocalAsync(sub);
+                else if (string.Equals(sub.Provider, "115", StringComparison.OrdinalIgnoreCase) && _net115 != null)
+                    localPath = await _net115.DownloadSubtitleToLocalAsync(sub);
+                else
+                    localPath = await _quark.DownloadSubtitleToLocalAsync(sub);
                 if (gen != _loadGeneration || rev != _subtitleRevision) return;
                 if (!isManual && (_userManualSubOverride || !_subEnabled || _detectedHardsub)) return;
                 if (string.IsNullOrEmpty(localPath)) return;
@@ -1875,9 +1940,12 @@ namespace QuarkBoxNative
                 // Refresh URL if close to expiry
                 if (_streamInfo.ExpiresAt - JsonHelper.NowMs() < 60000)
                 {
-                    _streamInfo = (Is115Current() && _net115 != null)
-                        ? await _net115.GetPlayStreamAsync(_file.Fid, target.Resolution, true)
-                        : await _quark.GetTranscodeStreamAsync(_file.Fid, target.Resolution, true);
+                    if (Is115Current() && _net115 != null)
+                        _streamInfo = await _net115.GetPlayStreamAsync(_file.Fid, target.Resolution, true);
+                    else if (IsBaiduCurrent() && _baidu != null)
+                        _streamInfo = await _baidu.GetPlayStreamAsync(_file.Fid, !string.IsNullOrEmpty(_file.Path) ? _file.Path : _file.PickCode, target.Resolution, true);
+                    else
+                        _streamInfo = await _quark.GetTranscodeStreamAsync(_file.Fid, target.Resolution, true);
                     if (gen != _loadGeneration) return;
                     if (_streamInfo != null && _streamInfo.Selected != null)
                         _currentVariant = _streamInfo.Selected;
@@ -2641,7 +2709,7 @@ namespace QuarkBoxNative
             double cacheSpeed = _mpv.GetDouble("cache-speed", 0);
             double cacheDur = _mpv.GetDouble("demuxer-cache-duration", 0);
 
-            string provLabel = Is115Current() ? "115网盘" : "夸克网盘";
+            string provLabel = Is115Current() ? "115网盘" : (IsBaiduCurrent() ? "百度网盘" : "夸克网盘");
             string varLabel = _currentVariant != null ? _currentVariant.DisplayLabel : "默认流";
             string streamTag = isRaw ? (varLabel + "（多线程加速）") : (varLabel + "（云端转码）");
             string sizeStr = "";

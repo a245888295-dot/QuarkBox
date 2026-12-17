@@ -215,6 +215,35 @@ namespace QuarkBoxNative
             return btn;
         }
 
+        public static void SetButtonLabel(Button btn, string text, Brush fg = null)
+        {
+            if (btn == null) return;
+            var sp = btn.Content as StackPanel;
+            if (sp != null)
+            {
+                TextBlock targetTb = null;
+                foreach (var ch in sp.Children)
+                {
+                    var tb = ch as TextBlock;
+                    if (tb != null) targetTb = tb;
+                }
+                if (targetTb != null)
+                {
+                    targetTb.Text = text ?? "";
+                    if (fg != null) targetTb.Foreground = fg;
+                    return;
+                }
+            }
+            var plain = btn.Content as TextBlock;
+            if (plain != null)
+            {
+                plain.Text = text ?? "";
+                if (fg != null) plain.Foreground = fg;
+                return;
+            }
+            btn.Content = text ?? "";
+        }
+
         public static Button CreateIconButton(string iconName, double size = 38, double iconSize = 18, Brush fg = null)
         {
             var b = fg ?? TextBrush;

@@ -3,6 +3,7 @@ package com.quarkbox.app.ui.screens
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.view.View
 import android.view.inputmethod.InputMethodManager
@@ -13,10 +14,12 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,6 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -67,21 +71,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.quarkbox.app.QuarkBoxApp
+import com.quarkbox.app.data.BaiduClient
 import com.quarkbox.app.data.Netdisk115Client
+import com.quarkbox.app.data.QrBaiduSessionInfo
 import com.quarkbox.app.data.Qr115SessionInfo
 import com.quarkbox.app.data.QrSessionInfo
 import com.quarkbox.app.data.QuarkClient
 import com.quarkbox.app.ui.components.QrCodeImage
+import com.quarkbox.app.ui.components.tvFieldKeyNav
 import com.quarkbox.app.ui.components.tvFocusHighlight
 import com.quarkbox.app.ui.theme.AdaptiveLayout
 import com.quarkbox.app.ui.theme.ObsidianColors
@@ -106,15 +117,30 @@ internal fun hideSoftKeyboard(view: View?, clearViewFocus: Boolean = false) {
 fun QuarkLoginDialog(
     quarkClient: QuarkClient,
     netdisk115Client: Netdisk115Client,
+    baidu: BaiduClient = QuarkBoxApp.instance.baiduClient,
     initialProvider: String = "quark",
     adaptive: AdaptiveLayout,
     onDismiss: () -> Unit,
     onLoginSuccess: (String) -> Unit
 ) {
-    var provider by remember(initialProvider) { mutableStateOf(if (initialProvider.equals("115", true)) "115" else "quark") }
+    var provider by remember(initialProvider) {
+        mutableStateOf(
+            when {
+                initialProvider.equals("115", true) -> "115"
+                initialProvider.equals("baidu", true) -> "baidu"
+                else -> "quark"
+            }
+        )
+    }
     // On TV / Projector / Tablet default straight to QR Scan login so no TV remote typing is needed!
     val defaultTab = if (adaptive.isTv || adaptive.sizeClass != ScreenSizeClass.COMPACT) 1 else 0
-    var selectedTab by remember { mutableIntStateOf(defaultTab) }
+    var selectedTab by remember { mutableIntStateOf(if (initialProvider.equals("baidu", true)) 0 else defaultTab) }
+    val tabCount = if (provider == "baidu") 2 else 3
+    val safeSelectedTab = selectedTab.coerceIn(0, tabCount - 1)
+    LaunchedEffect(provider) {
+        val maxIdx = if (provider == "baidu") 1 else 2
+        if (selectedTab > maxIdx) selectedTab = 0
+    }
     val dialogView = LocalView.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -150,12 +176,16 @@ fun QuarkLoginDialog(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (provider == "115") "连接 115 网盘" else "连接夸克网盘",
+                            text = when (provider) {
+                                "115" -> "连接 115 网盘"
+                                "baidu" -> "连接百度网盘"
+                                else -> "连接夸克网盘"
+                            },
                             color = ObsidianColors.TextPrimary,
                             style = MaterialTheme.typography.titleLarge
                         )
                         Text(
-                            text = if (adaptive.isTv) "遥控器切换「夸克 / 115」，直接用手机扫码即可一键登录大屏"
+                            text = if (adaptive.isTv) "遥控器切换「夸克 / 115 / 百度」，直接用手机扫码即可一键登录大屏"
                             else "仅用于读取个人网盘影视目录与播放流，凭据仅存于本机",
                             color = if (adaptive.isTv) ObsidianColors.AmberBright.copy(alpha = 0.85f) else ObsidianColors.TextMuted,
                             style = MaterialTheme.typography.labelMedium
@@ -169,91 +199,127 @@ fun QuarkLoginDialog(
                     }
                 }
 
-                // Dual-Cloud Provider Switcher
-                Row(
+                // Multi-Cloud Provider Switcher (LazyRow prevents clipping on 360dp narrow phones)
+                LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp, vertical = 4.dp)
                 ) {
-                    FilterChip(
-                        selected = provider == "quark",
-                        onClick = {
-                            if (!adaptive.isTv) focusManager.clearFocus()
-                            keyboardController?.hide()
-                            hideSoftKeyboard(dialogView, clearViewFocus = false)
-                            provider = "quark"
-                        },
-                        label = { Text("夸克网盘", fontWeight = FontWeight.Bold) },
-                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = ObsidianColors.AmberDim,
-                            selectedLabelColor = ObsidianColors.AmberBright,
-                            containerColor = ObsidianColors.Card,
-                            labelColor = ObsidianColors.TextSecondary
+                    item {
+                        FilterChip(
+                            selected = provider == "quark",
+                            onClick = {
+                                if (!adaptive.isTv) focusManager.clearFocus()
+                                keyboardController?.hide()
+                                hideSoftKeyboard(dialogView, clearViewFocus = false)
+                                if (provider != "quark") {
+                                    provider = "quark"
+                                    selectedTab = defaultTab
+                                }
+                            },
+                            label = { Text("夸克网盘", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false) },
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ObsidianColors.AmberDim,
+                                selectedLabelColor = ObsidianColors.AmberBright,
+                                containerColor = ObsidianColors.Card,
+                                labelColor = ObsidianColors.TextSecondary
+                            )
                         )
-                    )
-                    FilterChip(
-                        selected = provider == "115",
-                        onClick = {
-                            if (!adaptive.isTv) focusManager.clearFocus()
-                            keyboardController?.hide()
-                            hideSoftKeyboard(dialogView, clearViewFocus = false)
-                            provider = "115"
-                        },
-                        label = { Text("115 网盘", fontWeight = FontWeight.Bold) },
-                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = ObsidianColors.AmberDim,
-                            selectedLabelColor = ObsidianColors.AmberBright,
-                            containerColor = ObsidianColors.Card,
-                            labelColor = ObsidianColors.TextSecondary
+                    }
+                    item {
+                        FilterChip(
+                            selected = provider == "115",
+                            onClick = {
+                                if (!adaptive.isTv) focusManager.clearFocus()
+                                keyboardController?.hide()
+                                hideSoftKeyboard(dialogView, clearViewFocus = false)
+                                if (provider != "115") {
+                                    provider = "115"
+                                    selectedTab = defaultTab
+                                }
+                            },
+                            label = { Text("115 网盘", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false) },
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ObsidianColors.AmberDim,
+                                selectedLabelColor = ObsidianColors.AmberBright,
+                                containerColor = ObsidianColors.Card,
+                                labelColor = ObsidianColors.TextSecondary
+                            )
                         )
-                    )
+                    }
+                    item {
+                        FilterChip(
+                            selected = provider == "baidu",
+                            onClick = {
+                                if (!adaptive.isTv) focusManager.clearFocus()
+                                keyboardController?.hide()
+                                hideSoftKeyboard(dialogView, clearViewFocus = false)
+                                if (provider != "baidu") {
+                                    provider = "baidu"
+                                    selectedTab = 0
+                                }
+                            },
+                            label = { Text("百度网盘", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false) },
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ObsidianColors.AmberDim,
+                                selectedLabelColor = ObsidianColors.AmberBright,
+                                containerColor = ObsidianColors.Card,
+                                labelColor = ObsidianColors.TextSecondary
+                            )
+                        )
+                    }
                 }
 
                 TabRow(
-                    selectedTabIndex = selectedTab,
+                    selectedTabIndex = safeSelectedTab,
                     containerColor = ObsidianColors.Surface,
                     contentColor = ObsidianColors.Amber,
                     indicator = { tabPositions ->
-                        TabRowDefaults.SecondaryIndicator(
-                            modifier = Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
-                            color = ObsidianColors.Amber
-                        )
+                        tabPositions.getOrNull(safeSelectedTab)?.let { pos ->
+                            TabRowDefaults.SecondaryIndicator(
+                                modifier = Modifier.tabIndicatorOffset(pos),
+                                color = ObsidianColors.Amber
+                            )
+                        }
                     }
                 ) {
+                    if (provider != "baidu") {
+                        Tab(
+                            selected = safeSelectedTab == 0,
+                            onClick = {
+                                if (!adaptive.isTv) focusManager.clearFocus()
+                                keyboardController?.hide()
+                                hideSoftKeyboard(dialogView, clearViewFocus = false)
+                                selectedTab = 0
+                            },
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(6.dp)),
+                            text = { Text("网页登录", fontWeight = FontWeight.Medium) },
+                            icon = { Icon(Icons.Rounded.Language, null, modifier = Modifier.size(18.dp)) }
+                        )
+                    }
                     Tab(
-                        selected = selectedTab == 0,
+                        selected = safeSelectedTab == if (provider == "baidu") 0 else 1,
                         onClick = {
                             if (!adaptive.isTv) focusManager.clearFocus()
                             keyboardController?.hide()
                             hideSoftKeyboard(dialogView, clearViewFocus = false)
-                            selectedTab = 0
-                        },
-                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(6.dp)),
-                        text = { Text("网页登录", fontWeight = FontWeight.Medium) },
-                        icon = { Icon(Icons.Rounded.Language, null, modifier = Modifier.size(18.dp)) }
-                    )
-                    Tab(
-                        selected = selectedTab == 1,
-                        onClick = {
-                            if (!adaptive.isTv) focusManager.clearFocus()
-                            keyboardController?.hide()
-                            hideSoftKeyboard(dialogView, clearViewFocus = false)
-                            selectedTab = 1
+                            selectedTab = if (provider == "baidu") 0 else 1
                         },
                         modifier = Modifier.tvFocusHighlight(RoundedCornerShape(6.dp)),
                         text = { Text("扫码登录", fontWeight = FontWeight.Medium) },
                         icon = { Icon(Icons.Rounded.QrCode2, null, modifier = Modifier.size(18.dp)) }
                     )
                     Tab(
-                        selected = selectedTab == 2,
+                        selected = safeSelectedTab == if (provider == "baidu") 1 else 2,
                         onClick = {
                             if (!adaptive.isTv) focusManager.clearFocus()
                             keyboardController?.hide()
                             hideSoftKeyboard(dialogView, clearViewFocus = false)
-                            selectedTab = 2
+                            selectedTab = if (provider == "baidu") 1 else 2
                         },
                         modifier = Modifier.tvFocusHighlight(RoundedCornerShape(6.dp)),
                         text = { Text("Cookie", fontWeight = FontWeight.Medium) },
@@ -261,17 +327,24 @@ fun QuarkLoginDialog(
                     )
                 }
 
-                if (provider == "115") {
-                    when (selectedTab) {
-                        0 -> Web115LoginTab(netdisk115Client = netdisk115Client, onLoginSuccess = { onLoginSuccess("115") })
-                        1 -> Qr115LoginTab(netdisk115Client = netdisk115Client, onLoginSuccess = { onLoginSuccess("115") })
-                        2 -> Cookie115LoginTab(netdisk115Client = netdisk115Client, onLoginSuccess = { onLoginSuccess("115") })
-                    }
-                } else {
-                    when (selectedTab) {
-                        0 -> WebLoginTab(quarkClient = quarkClient, onLoginSuccess = { onLoginSuccess("quark") })
-                        1 -> QrLoginTab(quarkClient = quarkClient, onLoginSuccess = { onLoginSuccess("quark") })
-                        2 -> CookieLoginTab(quarkClient = quarkClient, onLoginSuccess = { onLoginSuccess("quark") })
+                Box(modifier = Modifier.weight(1f, fill = false).fillMaxWidth()) {
+                    if (provider == "115") {
+                        when (safeSelectedTab) {
+                            0 -> Web115LoginTab(netdisk115Client = netdisk115Client, onLoginSuccess = { onLoginSuccess("115") })
+                            1 -> Qr115LoginTab(netdisk115Client = netdisk115Client, onLoginSuccess = { onLoginSuccess("115") })
+                            else -> Cookie115LoginTab(netdisk115Client = netdisk115Client, onLoginSuccess = { onLoginSuccess("115") })
+                        }
+                    } else if (provider == "baidu") {
+                        when (safeSelectedTab) {
+                            0 -> QrBaiduLoginTab(baidu = baidu, onLoginSuccess = { onLoginSuccess("baidu") })
+                            else -> CookieBaiduLoginTab(baidu = baidu, onLoginSuccess = { onLoginSuccess("baidu") })
+                        }
+                    } else {
+                        when (safeSelectedTab) {
+                            0 -> WebLoginTab(quarkClient = quarkClient, onLoginSuccess = { onLoginSuccess("quark") })
+                            1 -> QrLoginTab(quarkClient = quarkClient, onLoginSuccess = { onLoginSuccess("quark") })
+                            else -> CookieLoginTab(quarkClient = quarkClient, onLoginSuccess = { onLoginSuccess("quark") })
+                        }
                     }
                 }
             }
@@ -319,11 +392,13 @@ private fun WebLoginTab(
         errorMsg = ""
         statusText = "检测到登录凭据，正在校验账号…"
         scope.launch {
+            val prevCookie = quarkClient.cookie
             try {
-                quarkClient.setCookie(c, persist = true)
+                quarkClient.setCookie(c, persist = false)
                 quarkClient.validateAndSave()
                 onLoginSuccess()
             } catch (e: Exception) {
+                quarkClient.setCookie(prevCookie, persist = true)
                 validating = false
                 errorMsg = e.message ?: "校验失败，请重试"
                 statusText = "在下方登录夸克账号后将自动获取凭据"
@@ -370,21 +445,24 @@ private fun WebLoginTab(
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.weight(1f)
             )
+            Spacer(Modifier.width(10.dp))
             OutlinedButton(
                 onClick = { tryCaptureAndValidate(manual = true) },
                 enabled = !validating,
                 shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f)),
                 modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
             ) {
-                Text("同步凭据", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelMedium)
+                Text("同步凭据", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
             }
         }
 
         AndroidView(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(450.dp),
+                .heightIn(min = 240.dp, max = 450.dp)
+                .weight(1f, fill = false),
             factory = { ctx ->
                 CookieManager.getInstance().setAcceptCookie(true)
                 WebView(ctx).apply {
@@ -483,7 +561,7 @@ private fun QrLoginTab(
             ) {
                 CircularProgressIndicator(color = ObsidianColors.Amber)
             }
-        } else if (session != null) {
+        } else if (session != null && !isExpired) {
             QrCodeImage(content = session!!.qrUrl, sizeDp = 220.dp)
         }
 
@@ -516,18 +594,20 @@ private fun QrLoginTab(
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
                 ) {
-                    Text("跳转夸克授权", fontWeight = FontWeight.Bold)
+                    Text("跳转夸克授权", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 }
             }
             OutlinedButton(
-                onClick = { scope.launch { refreshKey++ } },
+                enabled = !loading,
+                onClick = { if (!loading) scope.launch { refreshKey++ } },
                 shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 border = BorderStroke(1.dp, ObsidianColors.Border),
                 modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
             ) {
                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("刷新二维码", color = ObsidianColors.TextPrimary)
+                Text("刷新二维码", color = ObsidianColors.TextPrimary, maxLines = 1, softWrap = false)
             }
         }
     }
@@ -579,26 +659,36 @@ private fun CookieLoginTab(
                 focusedTextColor = ObsidianColors.TextPrimary,
                 unfocusedTextColor = ObsidianColors.TextPrimary
             ),
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier.fillMaxWidth().tvFieldKeyNav(focusManager)
         )
         if (error.isNotBlank()) {
             Spacer(Modifier.height(8.dp))
             Text(error, color = ObsidianColors.Error, style = MaterialTheme.typography.labelMedium)
         }
         Spacer(Modifier.height(16.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
             OutlinedButton(
                 onClick = {
                     val clip = clipboard.getText()?.text.orEmpty().trim()
-                    if (clip.isNotBlank()) cookieText = clip
+                    if (clip.isNotBlank()) {
+                        cookieText = clip
+                        error = ""
+                    } else {
+                        error = "剪贴板为空，请先复制 Cookie"
+                    }
                 },
                 shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 border = BorderStroke(1.dp, ObsidianColors.Border),
                 modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
             ) {
-                Icon(Icons.Rounded.ContentPaste, null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("粘贴剪贴板", color = ObsidianColors.TextPrimary)
+                Icon(Icons.Rounded.ContentPaste, null, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("粘贴剪贴板", color = ObsidianColors.TextPrimary, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
             Button(
                 enabled = !busy && cookieText.isNotBlank(),
@@ -609,11 +699,13 @@ private fun CookieLoginTab(
                     busy = true
                     error = ""
                     scope.launch {
+                        val prevCookie = quarkClient.cookie
                         try {
-                            quarkClient.setCookie(cookieText.trim(), persist = true)
+                            quarkClient.setCookie(cookieText.trim(), persist = false)
                             quarkClient.validateAndSave()
                             onLoginSuccess()
                         } catch (e: Exception) {
+                            quarkClient.setCookie(prevCookie, persist = true)
                             error = e.message ?: "Cookie 无效或已过期"
                         } finally {
                             busy = false
@@ -625,6 +717,7 @@ private fun CookieLoginTab(
                     contentColor = ObsidianColors.OnAmber
                 ),
                 shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
             ) {
                 if (busy) {
@@ -634,7 +727,7 @@ private fun CookieLoginTab(
                         modifier = Modifier.size(18.dp)
                     )
                 } else {
-                    Text("验证并登录", fontWeight = FontWeight.Bold)
+                    Text("验证并登录", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -683,11 +776,13 @@ private fun Web115LoginTab(
         errorMsg = ""
         statusText = "检测到 115 凭据，正在校验账号…"
         scope.launch {
+            val prevCookie = netdisk115Client.cookie
             try {
-                netdisk115Client.setCookie(c, persist = true)
+                netdisk115Client.setCookie(c, persist = false)
                 netdisk115Client.validateAndSave()
                 onLoginSuccess()
             } catch (e: Exception) {
+                netdisk115Client.setCookie(prevCookie, persist = false)
                 validating = false
                 errorMsg = e.message ?: "115 校验失败，请重试"
                 statusText = "在下方登录 115 账号后将自动获取凭据"
@@ -727,19 +822,21 @@ private fun Web115LoginTab(
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.weight(1f)
             )
+            Spacer(Modifier.width(10.dp))
             OutlinedButton(
                 onClick = { tryCaptureAndValidate(manual = true) },
                 enabled = !validating,
                 shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f)),
                 modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
             ) {
-                Text("同步凭据", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelMedium)
+                Text("同步凭据", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
             }
         }
 
         AndroidView(
-            modifier = Modifier.fillMaxWidth().height(430.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp, max = 430.dp).weight(1f, fill = false),
             factory = { ctx ->
                 CookieManager.getInstance().setAcceptCookie(true)
                 WebView(ctx).apply {
@@ -832,7 +929,7 @@ private fun Qr115LoginTab(
             ) {
                 CircularProgressIndicator(color = ObsidianColors.Amber)
             }
-        } else if (session != null) {
+        } else if (session != null && !isExpired) {
             QrCodeImage(content = session!!.qrUrl, sizeDp = 220.dp)
         }
 
@@ -850,14 +947,16 @@ private fun Qr115LoginTab(
         )
         Spacer(Modifier.height(18.dp))
         OutlinedButton(
-            onClick = { scope.launch { refreshKey++ } },
+            enabled = !loading,
+            onClick = { if (!loading) scope.launch { refreshKey++ } },
             shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
             border = BorderStroke(1.dp, ObsidianColors.Border),
             modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
         ) {
             Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
-            Text("刷新二维码", color = ObsidianColors.TextPrimary)
+            Text("刷新二维码", color = ObsidianColors.TextPrimary, maxLines = 1, softWrap = false)
         }
     }
 }
@@ -908,26 +1007,36 @@ private fun Cookie115LoginTab(
                 focusedTextColor = ObsidianColors.TextPrimary,
                 unfocusedTextColor = ObsidianColors.TextPrimary
             ),
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier.fillMaxWidth().tvFieldKeyNav(focusManager)
         )
         if (error.isNotBlank()) {
             Spacer(Modifier.height(8.dp))
             Text(error, color = ObsidianColors.Error, style = MaterialTheme.typography.labelMedium)
         }
         Spacer(Modifier.height(16.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
             OutlinedButton(
                 onClick = {
                     val clip = clipboard.getText()?.text.orEmpty().trim()
-                    if (clip.isNotBlank()) cookieText = clip
+                    if (clip.isNotBlank()) {
+                        cookieText = clip
+                        error = ""
+                    } else {
+                        error = "剪贴板为空，请先复制 Cookie"
+                    }
                 },
                 shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 border = BorderStroke(1.dp, ObsidianColors.Border),
                 modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
             ) {
-                Icon(Icons.Rounded.ContentPaste, null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("粘贴剪贴板", color = ObsidianColors.TextPrimary)
+                Icon(Icons.Rounded.ContentPaste, null, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("粘贴剪贴板", color = ObsidianColors.TextPrimary, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
             Button(
                 enabled = !busy && cookieText.isNotBlank(),
@@ -938,11 +1047,13 @@ private fun Cookie115LoginTab(
                     busy = true
                     error = ""
                     scope.launch {
+                        val prevCookie = netdisk115Client.cookie
                         try {
-                            netdisk115Client.setCookie(cookieText.trim(), persist = true)
+                            netdisk115Client.setCookie(cookieText.trim(), persist = false)
                             netdisk115Client.validateAndSave()
                             onLoginSuccess()
                         } catch (e: Exception) {
+                            netdisk115Client.setCookie(prevCookie, persist = false)
                             error = e.message ?: "115 Cookie 无效或已过期"
                         } finally {
                             busy = false
@@ -954,6 +1065,7 @@ private fun Cookie115LoginTab(
                     contentColor = ObsidianColors.OnAmber
                 ),
                 shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
             ) {
                 if (busy) {
@@ -963,7 +1075,274 @@ private fun Cookie115LoginTab(
                         modifier = Modifier.size(18.dp)
                     )
                 } else {
-                    Text("验证并登录 115", fontWeight = FontWeight.Bold)
+                    Text("验证并登录", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+/* ==================== Baidu Netdisk Login Tabs ==================== */
+
+@Composable
+private fun QrBaiduLoginTab(
+    baidu: BaiduClient,
+    onLoginSuccess: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var session by remember { mutableStateOf<QrBaiduSessionInfo?>(null) }
+    var qrBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var status by remember { mutableStateOf("正在生成百度登录二维码…") }
+    var isExpired by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(true) }
+    var refreshKey by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(refreshKey) {
+        loading = true
+        isExpired = false
+        status = "正在生成百度登录二维码…"
+        session = null
+        qrBytes = null
+        try {
+            val info = baidu.startQrLogin()
+            session = info
+            qrBytes = runCatching { baidu.fetchQrImageBytes(info.qrImageUrl) }.getOrNull()
+            loading = false
+            status = "请使用百度 App / 百度网盘 App 扫码"
+            while (true) {
+                delay(2000L)
+                val poll = baidu.pollQrLogin(info)
+                status = if (poll.status == "waiting" && poll.message.contains("已扫码")) {
+                    "已扫码，请在手机确认"
+                } else {
+                    poll.message.ifBlank { "请使用百度 App / 百度网盘 App 扫码" }
+                }
+                when (poll.status) {
+                    "success" -> {
+                        onLoginSuccess()
+                        return@LaunchedEffect
+                    }
+                    "expired", "failed" -> {
+                        isExpired = true
+                        return@LaunchedEffect
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            loading = false
+            isExpired = true
+            status = "百度二维码加载失败：${e.message}"
+        }
+    }
+
+    val decodedBitmap = remember(qrBytes) {
+        qrBytes?.let { bytes ->
+            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+        }
+    }
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp)
+    ) {
+        if (loading) {
+            Box(
+                modifier = Modifier.size(210.dp).clip(RoundedCornerShape(16.dp)).background(ObsidianColors.Card),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(color = ObsidianColors.Amber)
+            }
+        } else if (session != null) {
+            if (decodedBitmap != null) {
+                Box(
+                    modifier = Modifier
+                        .size(220.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.White)
+                        .padding(12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Image(
+                        bitmap = decodedBitmap.asImageBitmap(),
+                        contentDescription = "百度扫码登录二维码",
+                        alpha = if (isExpired) 0.15f else 1f,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (isExpired) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xCC08090C)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "二维码已失效",
+                                color = ObsidianColors.Error,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            } else if (!isExpired) {
+                QrCodeImage(content = session!!.qrUrl, sizeDp = 220.dp)
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Text(
+            text = status,
+            color = if (isExpired) ObsidianColors.Error else ObsidianColors.TextPrimary,
+            style = MaterialTheme.typography.bodyMedium
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "请使用百度 App / 百度网盘 App 扫码，已扫码后在手机端点击确认即可登录大屏",
+            color = ObsidianColors.TextMuted,
+            style = MaterialTheme.typography.labelMedium
+        )
+        Spacer(Modifier.height(18.dp))
+        OutlinedButton(
+            enabled = !loading,
+            onClick = { if (!loading) scope.launch { refreshKey++ } },
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            border = BorderStroke(1.dp, ObsidianColors.Border),
+            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+        ) {
+            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("刷新二维码", color = ObsidianColors.TextPrimary, maxLines = 1, softWrap = false)
+        }
+    }
+}
+
+@Composable
+private fun CookieBaiduLoginTab(
+    baidu: BaiduClient,
+    onLoginSuccess: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val view = LocalView.current
+    var cookieText by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            focusManager.clearFocus()
+            keyboardController?.hide()
+            hideSoftKeyboard(view)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp)
+    ) {
+        Text(
+            text = "粘贴百度网盘网页版 Cookie（需包含 BDUSS 与 STOKEN 字段）",
+            color = ObsidianColors.TextSecondary,
+            style = MaterialTheme.typography.bodyMedium
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = "获取方式：电脑浏览器登录 pan.baidu.com → F12 开发者工具 → Network 任意请求的 Cookie 中复制 BDUSS 与 STOKEN",
+            color = ObsidianColors.TextMuted,
+            style = MaterialTheme.typography.labelSmall
+        )
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = cookieText,
+            onValueChange = { cookieText = it; error = "" },
+            placeholder = { Text("例如：BDUSS=...; STOKEN=...", color = ObsidianColors.TextMuted) },
+            minLines = 4,
+            maxLines = 6,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = ObsidianColors.Amber,
+                unfocusedBorderColor = ObsidianColors.Border,
+                focusedTextColor = ObsidianColors.TextPrimary,
+                unfocusedTextColor = ObsidianColors.TextPrimary
+            ),
+            modifier = Modifier.fillMaxWidth().tvFieldKeyNav(focusManager)
+        )
+        if (error.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(error, color = ObsidianColors.Error, style = MaterialTheme.typography.labelMedium)
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            OutlinedButton(
+                onClick = {
+                    val clip = clipboard.getText()?.text.orEmpty().trim()
+                    if (clip.isNotBlank()) {
+                        cookieText = clip
+                        error = ""
+                    } else {
+                        error = "剪贴板为空，请先复制 Cookie"
+                    }
+                },
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                border = BorderStroke(1.dp, ObsidianColors.Border),
+                modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
+            ) {
+                Icon(Icons.Rounded.ContentPaste, null, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("粘贴剪贴板", color = ObsidianColors.TextPrimary, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            }
+            Button(
+                enabled = !busy && cookieText.isNotBlank(),
+                onClick = {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                    hideSoftKeyboard(view)
+                    busy = true
+                    error = ""
+                    scope.launch {
+                        val prevCookie = baidu.cookie
+                        try {
+                            baidu.setCookie(cookieText.trim(), persist = false)
+                            baidu.validateAndSave()
+                            onLoginSuccess()
+                        } catch (e: Exception) {
+                            baidu.setCookie(prevCookie, persist = false)
+                            error = e.message ?: "百度 Cookie 无效或已过期"
+                        } finally {
+                            busy = false
+                        }
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ObsidianColors.Amber,
+                    contentColor = ObsidianColors.OnAmber
+                ),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(
+                        color = ObsidianColors.OnAmber,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp)
+                    )
+                } else {
+                    Text("验证并登录", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
         }

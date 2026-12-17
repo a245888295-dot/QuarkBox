@@ -1,9 +1,11 @@
 using System;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 
@@ -13,12 +15,14 @@ namespace QuarkBoxNative
     {
         private readonly QuarkClient _quark;
         private readonly Netdisk115Client _net115;
+        private readonly BaiduClient _baidu;
         private readonly Action _onLoginSuccess;
         private readonly Action<string> _onCookieClick;
 
-        private string _provider = "quark"; // "quark" | "115"
+        private string _provider = "quark"; // "quark" | "115" | "baidu"
         private readonly Button _tabQuark;
         private readonly Button _tab115;
+        private readonly Button _tabBaidu;
         private readonly TextBlock _cardTitle;
         private readonly TextBlock _cardSub;
         private readonly Image _qrImage;
@@ -34,14 +38,16 @@ namespace QuarkBoxNative
         private readonly DispatcherTimer _secTimer;
         private QrSessionInfo _session;
         private Qr115SessionInfo _session115;
+        private QrBaiduSessionInfo _sessionBaidu;
         private int _remainSec;
         private bool _polling;
         private bool _disposed;
 
-        public LoginView(QuarkClient quark, string initialError, Action onLoginSuccess, Action<string> onCookieClick, Netdisk115Client net115 = null)
+        public LoginView(QuarkClient quark, string initialError, Action onLoginSuccess, Action<string> onCookieClick, Netdisk115Client net115 = null, BaiduClient baidu = null)
         {
             _quark = quark;
             _net115 = net115;
+            _baidu = baidu;
             _onLoginSuccess = onLoginSuccess;
             _onCookieClick = onCookieClick;
 
@@ -74,6 +80,11 @@ namespace QuarkBoxNative
             Children.Add(glow1);
             Children.Add(glow2);
 
+            var scroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            };
             var center = new Grid
             {
                 MaxWidth = 1000,
@@ -98,19 +109,20 @@ namespace QuarkBoxNative
 
             var h1 = new TextBlock
             {
-                FontSize = 42,
+                FontSize = 40,
                 FontWeight = FontWeights.ExtraBold,
-                LineHeight = 52,
+                LineHeight = 50,
+                TextWrapping = TextWrapping.Wrap,
                 Foreground = CinemaTheme.TextBrush,
                 Margin = new Thickness(0, 0, 0, 16)
             };
-            h1.Inlines.Add(new System.Windows.Documents.Run("连接夸克 / 115 网盘，\n开启你的"));
+            h1.Inlines.Add(new System.Windows.Documents.Run("连接夸克 / 115 / 百度网盘，\n开启你的"));
             h1.Inlines.Add(new System.Windows.Documents.Run("私人影院") { Foreground = CinemaTheme.AccentBrush });
             left.Children.Add(h1);
 
             left.Children.Add(new TextBlock
             {
-                Text = "Windows 原生桌面影院客户端。同时支持夸克网盘与 115 网盘直连，扫码登录一次，即可自动整理电影剧集、匹配精美海报墙并硬解播放 4K 原画与内嵌字幕。",
+                Text = "Windows 原生桌面影院客户端。同时支持夸克网盘、115 网盘与百度网盘直连，扫码登录一次，即可自动整理电影剧集、匹配精美海报墙并硬解播放 4K 原画与内嵌字幕。",
                 FontSize = 14.5,
                 LineHeight = 24,
                 Foreground = CinemaTheme.MutedBrush,
@@ -181,8 +193,19 @@ namespace QuarkBoxNative
                 Cursor = System.Windows.Input.Cursors.Hand,
                 Template = CinemaTheme.RoundedButtonTemplate(15)
             };
+            _tabBaidu = new Button
+            {
+                Content = new TextBlock { Text = "百度网盘", FontSize = 12.5, FontWeight = FontWeights.Bold },
+                Height = 30,
+                Padding = new Thickness(16, 0, 16, 0),
+                Margin = new Thickness(4, 0, 0, 0),
+                BorderThickness = new Thickness(0),
+                Cursor = System.Windows.Input.Cursors.Hand,
+                Template = CinemaTheme.RoundedButtonTemplate(15)
+            };
             tabRow.Children.Add(_tabQuark);
             if (_net115 != null) tabRow.Children.Add(_tab115);
+            if (_baidu != null) tabRow.Children.Add(_tabBaidu);
             tabWrap.Child = tabRow;
             cardStack.Children.Add(tabWrap);
 
@@ -202,6 +225,8 @@ namespace QuarkBoxNative
                 Text = "打开手机夸克 App，点击「扫一扫」确认登录",
                 FontSize = 12.5,
                 Foreground = CinemaTheme.MutedBrush,
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(0, 0, 0, 20)
             };
@@ -209,6 +234,7 @@ namespace QuarkBoxNative
 
             _tabQuark.Click += delegate { SwitchProvider("quark"); };
             _tab115.Click += delegate { SwitchProvider("115"); };
+            _tabBaidu.Click += delegate { SwitchProvider("baidu"); };
             UpdateProviderTabUi();
 
             var qrFrame = new Border
@@ -303,7 +329,8 @@ namespace QuarkBoxNative
             card.Child = cardStack;
             Grid.SetColumn(card, 2);
             center.Children.Add(card);
-            Children.Add(center);
+            scroll.Content = center;
+            Children.Add(scroll);
 
             _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1800) };
             _pollTimer.Tick += OnPollTick;
@@ -358,7 +385,7 @@ namespace QuarkBoxNative
 
             var sp = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             sp.Children.Add(new TextBlock { Text = title, FontSize = 13.5, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush });
-            sp.Children.Add(new TextBlock { Text = desc, FontSize = 12, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 2, 0, 0) });
+            sp.Children.Add(new TextBlock { Text = desc, FontSize = 12, Foreground = CinemaTheme.MutedBrush, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) });
             Grid.SetColumn(sp, 1);
             g.Children.Add(sp);
 
@@ -379,6 +406,7 @@ namespace QuarkBoxNative
             _provider = prov;
             _session = null;
             _session115 = null;
+            _sessionBaidu = null;
             UpdateProviderTabUi();
             LoadQrAsync();
         }
@@ -386,23 +414,48 @@ namespace QuarkBoxNative
         private void UpdateProviderTabUi()
         {
             bool is115 = _provider == "115";
-            _tabQuark.Background = !is115 ? CinemaTheme.AccentBrush : Brushes.Transparent;
-            ((TextBlock)_tabQuark.Content).Foreground = !is115 ? CinemaTheme.DarkTextBrush : CinemaTheme.MutedBrush;
+            bool isBaidu = _provider == "baidu";
+            bool isQuark = !is115 && !isBaidu;
+            _tabQuark.Background = isQuark ? CinemaTheme.AccentBrush : Brushes.Transparent;
+            ((TextBlock)_tabQuark.Content).Foreground = isQuark ? CinemaTheme.DarkTextBrush : CinemaTheme.MutedBrush;
             _tab115.Background = is115 ? CinemaTheme.AccentBrush : Brushes.Transparent;
             ((TextBlock)_tab115.Content).Foreground = is115 ? CinemaTheme.DarkTextBrush : CinemaTheme.MutedBrush;
-            _cardTitle.Text = is115 ? "115 网盘扫码登录" : "夸克扫码登录";
-            _cardSub.Text = is115 ? "打开手机 115 App，扫一扫确认登录" : "打开手机夸克 App，点击「扫一扫」确认登录";
+            if (_tabBaidu != null)
+            {
+                _tabBaidu.Background = isBaidu ? CinemaTheme.AccentBrush : Brushes.Transparent;
+                ((TextBlock)_tabBaidu.Content).Foreground = isBaidu ? CinemaTheme.DarkTextBrush : CinemaTheme.MutedBrush;
+            }
+            if (is115)
+            {
+                _cardTitle.Text = "115 网盘扫码登录";
+                _cardSub.Text = "打开手机 115 App，扫一扫确认登录";
+            }
+            else if (isBaidu)
+            {
+                _cardTitle.Text = "百度网盘扫码登录";
+                _cardSub.Text = "打开百度 App / 百度网盘 App，扫一扫确认登录";
+            }
+            else
+            {
+                _cardTitle.Text = "夸克扫码登录";
+                _cardSub.Text = "打开手机夸克 App，点击「扫一扫」确认登录";
+            }
         }
+
+        private int _qrLoadGen = 0;
 
         private async void LoadQrAsync()
         {
+            int gen = ++_qrLoadGen;
             string targetProv = _provider;
             _pollTimer.Stop();
             _secTimer.Stop();
             _qrOverlay.Visibility = Visibility.Visible;
+            _qrOverlay.Background = new SolidColorBrush(Color.FromArgb(232, 11, 13, 20));
+            _qrOverlayText.Foreground = CinemaTheme.TextBrush;
             _qrOverlayText.Text = "正在获取二维码…";
             _qrRefreshBtn.Visibility = Visibility.Collapsed;
-            _statusText.Text = targetProv == "115" ? "正在连接 115 网盘…" : "正在连接夸克…";
+            _statusText.Text = targetProv == "115" ? "正在连接 115 网盘…" : (targetProv == "baidu" ? "正在连接百度网盘…" : "正在连接夸克…");
             _countdownText.Text = "";
 
             try
@@ -410,16 +463,29 @@ namespace QuarkBoxNative
                 if (targetProv == "115" && _net115 != null)
                 {
                     var sess115 = await _net115.StartQrLoginAsync();
-                    if (_disposed || _provider != "115") return;
+                    if (_disposed || gen != _qrLoadGen || _provider != "115") return;
                     _session115 = sess115;
                     _qrImage.Source = QrCodeEncoder.RenderToBitmap(sess115.QrUrl, 6, 2);
                     _qrOverlay.Visibility = Visibility.Collapsed;
                     _remainSec = Math.Max(30, (int)((sess115.ExpiresAt - JsonHelper.NowMs()) / 1000));
                 }
+                else if (targetProv == "baidu" && _baidu != null)
+                {
+                    var sessBaidu = await _baidu.StartQrLoginAsync();
+                    if (_disposed || gen != _qrLoadGen || _provider != "baidu") return;
+                    _sessionBaidu = sessBaidu;
+                    byte[] qrBytes = null;
+                    try { qrBytes = await _baidu.FetchQrImageBytesAsync(sessBaidu.QrImageUrl); } catch { }
+                    if (_disposed || gen != _qrLoadGen || _provider != "baidu") return;
+                    var bmp = (qrBytes != null && qrBytes.Length > 0) ? CreateBitmapFromBytes(qrBytes) : null;
+                    _qrImage.Source = bmp != null ? (ImageSource)bmp : QrCodeEncoder.RenderToBitmap(sessBaidu.QrUrl, 6, 2);
+                    _qrOverlay.Visibility = Visibility.Collapsed;
+                    _remainSec = Math.Max(30, (int)((sessBaidu.ExpiresAt - JsonHelper.NowMs()) / 1000));
+                }
                 else
                 {
                     var sess = await _quark.StartQrLoginAsync();
-                    if (_disposed || _provider != "quark") return;
+                    if (_disposed || gen != _qrLoadGen || _provider != "quark") return;
                     _session = sess;
                     _qrImage.Source = QrCodeEncoder.RenderToBitmap(sess.QrUrl, 6, 2);
                     _qrOverlay.Visibility = Visibility.Collapsed;
@@ -433,9 +499,28 @@ namespace QuarkBoxNative
             }
             catch (Exception ex)
             {
-                if (_disposed || _provider != targetProv) return;
+                if (_disposed || gen != _qrLoadGen || _provider != targetProv) return;
                 ShowExpired("获取二维码失败：" + ex.Message);
             }
+        }
+
+        private static BitmapImage CreateBitmapFromBytes(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0) return null;
+            try
+            {
+                var bmp = new BitmapImage();
+                using (var ms = new MemoryStream(bytes))
+                {
+                    bmp.BeginInit();
+                    bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.StreamSource = ms;
+                    bmp.EndInit();
+                    bmp.Freeze();
+                }
+                return bmp;
+            }
+            catch { return null; }
         }
 
         private void ShowExpired(string msg)
@@ -457,11 +542,54 @@ namespace QuarkBoxNative
         {
             if (_polling || _disposed) return;
             if (_provider == "115" && _session115 == null) return;
-            if (_provider != "115" && _session == null) return;
+            if (_provider == "baidu" && _sessionBaidu == null) return;
+            if (_provider != "115" && _provider != "baidu" && _session == null) return;
             string activeProv = _provider;
             _polling = true;
             try
             {
+                if (activeProv == "baidu" && _baidu != null)
+                {
+                    string st = await _baidu.PollQrLoginAsync(_sessionBaidu);
+                    if (_disposed || _provider != activeProv) return;
+                    if (st == "confirmed")
+                    {
+                        _pollTimer.Stop();
+                        _secTimer.Stop();
+                        _statusDot.Fill = CinemaTheme.GreenBrush;
+                        _statusText.Text = "登录成功，正在进入影院…";
+                        _countdownText.Text = "";
+                        _qrOverlay.Visibility = Visibility.Visible;
+                        _qrOverlay.Background = new SolidColorBrush(Color.FromArgb(230, 10, 28, 22));
+                        _qrOverlayText.Foreground = CinemaTheme.GreenBrush;
+                        _qrOverlayText.Text = "✓ 登录成功";
+                        _qrRefreshBtn.Visibility = Visibility.Collapsed;
+                        await Task.Delay(500);
+                        if (!_disposed && _onLoginSuccess != null) _onLoginSuccess();
+                        return;
+                    }
+                    if (st == "scanned")
+                    {
+                        _statusDot.Fill = CinemaTheme.AccentBrush;
+                        _statusText.Text = "已扫码，请在手机确认";
+                        return;
+                    }
+                    if (st == "canceled")
+                    {
+                        _pollTimer.Stop();
+                        _secTimer.Stop();
+                        ShowExpired("已取消登录，请刷新二维码");
+                        return;
+                    }
+                    if (st == "failed")
+                    {
+                        _pollTimer.Stop();
+                        _secTimer.Stop();
+                        ShowExpired("百度登录校验失败，请刷新二维码重试");
+                        return;
+                    }
+                    return;
+                }
                 var res = (activeProv == "115" && _net115 != null)
                     ? await _net115.PollQrLoginAsync(_session115)
                     : await _quark.PollQrLoginAsync(_session.Token);

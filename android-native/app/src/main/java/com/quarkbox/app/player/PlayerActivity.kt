@@ -203,6 +203,7 @@ import androidx.media3.exoplayer.Renderer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.quarkbox.app.QuarkBoxApp
+import com.quarkbox.app.data.BaiduClient
 import com.quarkbox.app.data.ExternalPlayerLauncher
 import com.quarkbox.app.data.HardsubDetector
 import com.quarkbox.app.data.HardsubPairResult
@@ -334,6 +335,7 @@ private enum class GestureOverlayKind { NONE, SEEK, BRIGHTNESS, VOLUME, SPEED_2X
 
 class PlayerActivity : ComponentActivity() {
 
+    private val baidu by lazy { QuarkBoxApp.instance.baiduClient }
     private val isInPipState = mutableStateOf(false)
     private var activePlayerRef: ExoPlayer? = null
     private var saveProgressCallback: (() -> Unit)? = null
@@ -534,6 +536,7 @@ private fun CinemaPlayerRoot(
     val store = app.store
     val quark = app.quarkClient
     val net115 = app.netdisk115Client
+    val baidu = app.baiduClient
     val scope = rememberCoroutineScope()
     val config = LocalConfiguration.current
     val isTablet = config.smallestScreenWidthDp >= 600
@@ -580,16 +583,23 @@ private fun CinemaPlayerRoot(
     val currentProvider = (currentFile?.provider?.ifBlank { mediaItem?.provider.orEmpty() } ?: mediaItem?.provider.orEmpty())
         .ifBlank { directProvider }.ifBlank { "quark" }
     val currentPickCode = (currentFile?.pickCode ?: "").ifBlank { directPickCode }
-    val is115 = currentProvider.equals("115", ignoreCase = true)
+    val isBaidu = currentProvider.equals("baidu", ignoreCase = true)
+    val providerKind = providerKindOf(currentProvider)
     val latestCurrentFile by rememberUpdatedState(currentFile)
     val latestCurrentFid by rememberUpdatedState(currentFid)
     val latestCurrentProvider by rememberUpdatedState(currentProvider)
     val latestCurrentPickCode by rememberUpdatedState(currentPickCode)
-    val latestIs115 by rememberUpdatedState(is115)
+    val latestProviderKind by rememberUpdatedState(providerKind)
     val activeProxy = remember { AtomicReference<String?>(null) }
-    val displayTitle = remember(mediaItem, currentFile, currentFileIndex, directTitle, is115) {
+    val displayTitle = remember(mediaItem, currentFile, currentFileIndex, directTitle, providerKind) {
         when {
-            mediaItem == null -> directTitle.ifBlank { if (is115) "115 视频" else "夸克视频" }
+            mediaItem == null -> directTitle.ifBlank {
+                when (providerKind) {
+                    "115" -> "115 视频"
+                    "baidu" -> "百度视频"
+                    else -> "夸克视频"
+                }
+            }
             mediaItem.isTv && currentFile != null -> "${mediaItem.title} · ${currentFile.displayEpisodeLabel(currentFileIndex)}"
             else -> mediaItem.title
         }
@@ -677,10 +687,10 @@ private fun CinemaPlayerRoot(
     val activeStreamHeaders = remember { AtomicReference<Map<String, String>>(quark.playerHeaders()) }
 
     fun applyHeadersForVariant(variant: VideoVariant?, provider: String) {
-        if (provider.equals("115", ignoreCase = true)) {
-            activeStreamHeaders.set(net115.playerHeaders(variant))
-        } else {
-            activeStreamHeaders.set(quark.playerHeaders(variant))
+        when (providerKindOf(provider)) {
+            "115" -> activeStreamHeaders.set(net115.playerHeaders(variant))
+            "baidu" -> activeStreamHeaders.set(baidu.playerHeaders(variant))
+            else -> activeStreamHeaders.set(quark.playerHeaders(variant))
         }
     }
 
@@ -690,21 +700,53 @@ private fun CinemaPlayerRoot(
             variant.resolution.equals("raw", true) ||
             variant.format.equals("direct", true)
         if (!isDirect) return variant.url
-        val is115Prov = provider.equals("115", ignoreCase = true)
-        val ck = if (is115Prov) variant.cookie.ifBlank { net115.cookie } else quark.cookie
-        val ua = if (is115Prov) variant.userAgent.ifBlank { Netdisk115Client.UA_115_BROWSER } else variant.userAgent.ifBlank { QuarkClient.PC_CLIENT_UA }
-        val ref = if (is115Prov) variant.referer.ifBlank { Netdisk115Client.REFERER_115 } else variant.referer.ifBlank { "https://pan.quark.cn/" }
-        val orig = if (is115Prov) Netdisk115Client.ORIGIN_115 else "https://pan.quark.cn"
+        val kind = providerKindOf(provider)
+        val ck = when (kind) {
+            "115" -> variant.cookie.ifBlank { net115.cookie }
+            "baidu" -> variant.cookie.ifBlank { baidu.cookie }
+            else -> quark.cookie
+        }
+        val ua = when (kind) {
+            "115" -> variant.userAgent.ifBlank { Netdisk115Client.UA_115_BROWSER }
+            "baidu" -> variant.userAgent.ifBlank { BaiduClient.UA_BAIDU_DOWNLOAD }
+            else -> variant.userAgent.ifBlank { QuarkClient.PC_CLIENT_UA }
+        }
+        val ref = when (kind) {
+            "115" -> variant.referer.ifBlank { Netdisk115Client.REFERER_115 }
+            "baidu" -> variant.referer.ifBlank { BaiduClient.REFERER_BAIDU }
+            else -> variant.referer.ifBlank { "https://pan.quark.cn/" }
+        }
+        val orig = when (kind) {
+            "115" -> Netdisk115Client.ORIGIN_115
+            "baidu" -> BaiduClient.ORIGIN_BAIDU
+            else -> "https://pan.quark.cn"
+        }
         val sz = if (variant.size > 0L) variant.size else (file?.size ?: 0L)
         val ext = file?.ext?.ifBlank { "mkv" } ?: "mkv"
         val fidSnap = file?.fid.orEmpty().ifBlank { latestCurrentFid }
         val pcSnap = file?.pickCode.orEmpty().ifBlank { latestCurrentPickCode }
         val refreshCb: (suspend () -> Pair<String, String>?)? = if (fidSnap.isNotBlank() || pcSnap.isNotBlank()) {
             {
-                if (is115Prov) net115.getDownloadUrlWithCookie(pcSnap.ifBlank { fidSnap }, force = true).let { (url, cookie) ->
-                    url to cookie.ifBlank { net115.cookie }
+                when (kind) {
+                    "115" -> net115.getDownloadUrlWithCookie(pcSnap.ifBlank { fidSnap }, force = true).let { (url, cookie) ->
+                        url to cookie.ifBlank { net115.cookie }
+                    }
+                    "baidu" -> {
+                        val info = baidu.getPlayStream(fidSnap, file?.path.orEmpty().ifBlank { pcSnap }, "original", forceRefresh = true)
+                        // Range-proxy refresh must ONLY use the original/direct variant, never an M3U8 transcode.
+                        val direct = info.all.firstOrNull {
+                            it.resolution.equals("original", true) ||
+                                it.resolution.equals("raw", true) ||
+                                it.format.equals("direct", true)
+                        } ?: info.selected.takeIf {
+                            it.resolution.equals("original", true) ||
+                                it.resolution.equals("raw", true) ||
+                                it.format.equals("direct", true)
+                        }
+                        direct?.let { it.url to it.cookie.ifBlank { baidu.cookie } }
+                    }
+                    else -> quark.getDownloadUrl(fidSnap, force = true) to quark.cookie
                 }
-                else quark.getDownloadUrl(fidSnap, force = true) to quark.cookie
             }
         } else null
         return runCatching {
@@ -722,16 +764,24 @@ private fun CinemaPlayerRoot(
     }
 
     suspend fun fetchStreamForCurrent(prefer: String, forceRefresh: Boolean): PlayStreamInfo {
-        return if (latestIs115) {
-            net115.getPlayStream(latestCurrentPickCode.ifBlank { latestCurrentFid }, prefer, forceRefresh)
-        } else {
-            quark.getPlayStream(latestCurrentFid, prefer, forceRefresh)
+        return when (latestProviderKind) {
+            "115" -> net115.getPlayStream(latestCurrentPickCode.ifBlank { latestCurrentFid }, prefer, forceRefresh)
+            "baidu" -> baidu.getPlayStream(
+                latestCurrentFid,
+                latestCurrentFile?.path.orEmpty().ifBlank { latestCurrentPickCode },
+                prefer,
+                forceRefresh
+            )
+            else -> quark.getPlayStream(latestCurrentFid, prefer, forceRefresh)
         }
     }
 
     suspend fun downloadCloudSubtitle(sub: SubtitleTrack) =
-        if (sub.provider.equals("115", ignoreCase = true)) net115.downloadSubtitleToLocal(sub)
-        else quark.downloadSubtitleToLocal(sub)
+        when (providerKindOf(sub.provider)) {
+            "115" -> net115.downloadSubtitleToLocal(sub)
+            "baidu" -> baidu.downloadSubtitleToLocal(sub)
+            else -> quark.downloadSubtitleToLocal(sub)
+        }
 
     lateinit var selectOnlineSubtitleFn: (OnlineSubtitleCandidate, Boolean) -> Unit
     lateinit var ensureOnlineSubtitleFallbackFn: (Boolean, Boolean) -> Unit
@@ -1133,30 +1183,63 @@ private fun CinemaPlayerRoot(
 
     fun openCurrentInExternalPlayer() {
         val v = activeVariant ?: return
-        val is115Prov = currentProvider.equals("115", ignoreCase = true)
+        val kind = providerKindOf(currentProvider)
         val isDirect = v.resolution.equals("original", true) || v.resolution.equals("raw", true) || v.format.equals("direct", true)
-        val ck = if (is115Prov) v.cookie.ifBlank { net115.cookie } else quark.cookie
-        val ua = if (is115Prov) v.userAgent.ifBlank { Netdisk115Client.UA_115_BROWSER } else v.userAgent.ifBlank { QuarkClient.PC_CLIENT_UA }
-        val ref = if (is115Prov) v.referer.ifBlank { Netdisk115Client.REFERER_115 } else v.referer.ifBlank { "https://pan.quark.cn/" }
-        val orig = if (is115Prov) Netdisk115Client.ORIGIN_115 else "https://pan.quark.cn"
+        val baseCookie = when (kind) {
+            "115" -> v.cookie.ifBlank { net115.cookie }
+            "baidu" -> v.cookie.ifBlank { baidu.cookie }
+            else -> quark.cookie
+        }
+        val ua = when (kind) {
+            "115" -> v.userAgent.ifBlank { Netdisk115Client.UA_115_BROWSER }
+            "baidu" -> v.userAgent.ifBlank { BaiduClient.UA_BAIDU_DOWNLOAD }
+            else -> v.userAgent.ifBlank { QuarkClient.PC_CLIENT_UA }
+        }
+        val ref = when (kind) {
+            "115" -> v.referer.ifBlank { Netdisk115Client.REFERER_115 }
+            "baidu" -> v.referer.ifBlank { BaiduClient.REFERER_BAIDU }
+            else -> v.referer.ifBlank { "https://pan.quark.cn/" }
+        }
+        val orig = when (kind) {
+            "115" -> Netdisk115Client.ORIGIN_115
+            "baidu" -> BaiduClient.ORIGIN_BAIDU
+            else -> "https://pan.quark.cn"
+        }
         exoPlayer.pause()
         val preferredPkg = store.prefs.externalPlayerPackage.ifBlank {
             ExternalPlayerLauncher.detectInstalledPlayers(activity).firstOrNull()?.packageName.orEmpty()
         }
-        ExternalPlayerLauncher.launch(
-            context = activity,
-            title = displayTitle,
-            remoteUrl = v.url,
-            cookie = ck,
-            userAgent = ua,
-            referer = ref,
-            origin = orig,
-            knownSize = if (v.size > 0L) v.size else (currentFile?.size ?: 0L),
-            ext = currentFile?.ext?.ifBlank { "mkv" } ?: "mkv",
-            isDirectRaw = isDirect,
-            preferredPackage = preferredPkg
-        ).onFailure {
-            subStatusToast = "未找到外部播放器（推荐安装芝杜 / Kodi / Nova / MX / VLC）"
+        val knownSize = if (v.size > 0L) v.size else (currentFile?.size ?: 0L)
+        val ext = currentFile?.ext?.ifBlank { "mkv" } ?: "mkv"
+        scope.launch {
+            // Refresh the stream URL first so stale (>5 min) links don't 403 inside the external player.
+            var launchUrl = v.url
+            var launchCookie = baseCookie
+            runCatching {
+                val fresh = fetchStreamForCurrent(v.resolution, forceRefresh = true)
+                val target = fresh.all.firstOrNull {
+                    it.resolution.equals(v.resolution, true) && it.format.equals(v.format, true)
+                } ?: fresh.selected
+                if (target.url.isNotBlank()) {
+                    launchUrl = target.url
+                    launchCookie = target.cookie.ifBlank { launchCookie }
+                }
+            }
+            ExternalPlayerLauncher.launch(
+                context = activity,
+                title = displayTitle,
+                remoteUrl = launchUrl,
+                cookie = launchCookie,
+                userAgent = ua,
+                referer = ref,
+                origin = orig,
+                knownSize = knownSize,
+                ext = ext,
+                isDirectRaw = isDirect,
+                preferredPackage = preferredPkg
+            ).onFailure {
+                subStatusToast = "未找到外部播放器（推荐安装芝杜 / Kodi / Nova / MX / VLC）"
+            }
         }
     }
 
@@ -1289,7 +1372,7 @@ private fun CinemaPlayerRoot(
                             exoPlayer = exoPlayer,
                             variant = activeVariant,
                             file = latestCurrentFile,
-                            is115 = latestIs115,
+                            provider = latestCurrentProvider,
                             durationMs = durationMs,
                             positionMs = positionMs,
                             bufferedMs = bufferedMs
@@ -1465,7 +1548,7 @@ private fun CinemaPlayerRoot(
                     exoPlayer = exoPlayer,
                     variant = activeVariant,
                     file = latestCurrentFile,
-                    is115 = latestIs115,
+                    provider = latestCurrentProvider,
                     durationMs = durationMs,
                     positionMs = positionMs,
                     bufferedMs = bufferedMs
@@ -1831,7 +1914,7 @@ private fun CinemaPlayerRoot(
                 if ((!onlineSubSearched || forceRefresh) && !onlineSubSearching) {
                     onlineSubSearching = true
                     val found = runCatching {
-                        OnlineSubtitleService.search(item, file, if (is115) net115 else null, vidDurSec)
+                        OnlineSubtitleService.search(item, file, if (providerKind == "115") net115 else null, vidDurSec)
                     }.getOrDefault(emptyList())
                     onlineSubSearching = false
                     if (gen != loadGeneration || subRev != subtitleRevision) return@launch
@@ -2267,7 +2350,7 @@ private fun CinemaPlayerRoot(
                 if (loadingStream) {
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        text = if (is115) "正在连接 115 高清流…" else "正在连接夸克高清流…",
+                        text = providerStreamLabel(currentProvider),
                         color = ObsidianColors.TextPrimary,
                         style = MaterialTheme.typography.labelLarge
                     )
@@ -2538,7 +2621,7 @@ private fun CinemaPlayerRoot(
                                 exoPlayer = exoPlayer,
                                 variant = activeVariant,
                                 file = currentFile,
-                                is115 = is115,
+                                provider = currentProvider,
                                 durationMs = durationMs,
                                 positionMs = positionMs,
                                 bufferedMs = bufferedMs
@@ -3024,7 +3107,7 @@ private fun CinemaPlayerRoot(
                                             exoPlayer = exoPlayer,
                                             variant = activeVariant,
                                             file = currentFile,
-                                            is115 = is115,
+                                            provider = currentProvider,
                                             durationMs = durationMs,
                                             positionMs = positionMs,
                                             bufferedMs = bufferedMs
@@ -3600,12 +3683,30 @@ private fun SmallOffsetChip(label: String, onClick: () -> Unit) {
 private fun pickBestSubtitleForFile(subs: List<SubtitleTrack>, file: MediaFile?): SubtitleTrack? =
     MediaParser.pickBestSubtitleForFile(subs, file, file?.episode != null)
 
+private fun providerKindOf(provider: String?): String = when {
+    provider.equals("115", ignoreCase = true) -> "115"
+    provider.equals("baidu", ignoreCase = true) -> "baidu"
+    else -> "quark"
+}
+
+private fun providerDisplayName(provider: String?): String = when (providerKindOf(provider)) {
+    "115" -> "115网盘"
+    "baidu" -> "百度网盘"
+    else -> "夸克网盘"
+}
+
+private fun providerStreamLabel(provider: String?): String = when (providerKindOf(provider)) {
+    "115" -> "正在连接 115 高清流…"
+    "baidu" -> "正在连接百度网盘高清流…"
+    else -> "正在连接夸克高清流…"
+}
+
 @OptIn(UnstableApi::class)
 private fun buildExoStatsSummary(
     exoPlayer: ExoPlayer,
     variant: VideoVariant?,
     file: MediaFile?,
-    is115: Boolean,
+    provider: String,
     durationMs: Long,
     positionMs: Long,
     bufferedMs: Long
@@ -3671,7 +3772,7 @@ private fun buildExoStatsSummary(
 
     val drops = exoPlayer.videoDecoderCounters?.droppedBufferCount ?: 0
     val bufAheadSec = ((bufferedMs - positionMs).coerceAtLeast(0L)) / 1000.0
-    val provLabel = if (is115) "115网盘" else "夸克网盘"
+    val provLabel = providerDisplayName(provider)
     val varLabel = variant?.label ?: "默认流"
     val streamTag = if (isRaw) "$varLabel（多线程加速）" else "$varLabel（云端转码）"
     val sizeStr = if (isRaw) {

@@ -28,13 +28,13 @@ if errorlevel 1 (
 
 if not exist "..\release" mkdir "..\release"
 if exist "app\build\outputs\apk\release\app-release.apk" (
-    copy /y "app\build\outputs\apk\release\app-release.apk" "..\release\QuarkBox-2.1.0-android-native.apk" >nul
+    copy /y "app\build\outputs\apk\release\app-release.apk" "..\release\QuarkBox-2.2.0-android-native.apk" >nul
     echo.
-    echo Built signed APK: ..\release\QuarkBox-2.1.0-android-native.apk
+    echo Built signed APK: ..\release\QuarkBox-2.2.0-android-native.apk
 ) else if exist "app\build\outputs\apk\release\app-release-unsigned.apk" (
-    copy /y "app\build\outputs\apk\release\app-release-unsigned.apk" "..\release\QuarkBox-2.1.0-android-native-unsigned.apk" >nul
+    copy /y "app\build\outputs\apk\release\app-release-unsigned.apk" "..\release\QuarkBox-2.2.0-android-native-unsigned.apk" >nul
     echo.
-    echo Built unsigned APK: ..\release\QuarkBox-2.1.0-android-native-unsigned.apk
+    echo Built unsigned APK: ..\release\QuarkBox-2.2.0-android-native-unsigned.apk
     echo Tip: Provide keystore.properties to produce a signed release APK.
 )
 endlocal

@@ -152,7 +152,8 @@ namespace QuarkBoxNative
             Netdisk115Client net115,
             MediaItem item,
             MediaFile file,
-            string explicitExe = "")
+            string explicitExe = "",
+            BaiduClient baidu = null)
         {
             if (item == null || file == null)
                 return Tuple.Create(false, "未选择可播放的文件");
@@ -169,13 +170,93 @@ namespace QuarkBoxNative
             try
             {
                 bool is115 = string.Equals(file.Provider, "115", StringComparison.OrdinalIgnoreCase);
+                bool isBaidu = string.Equals(file.Provider, "baidu", StringComparison.OrdinalIgnoreCase);
                 string ext = !string.IsNullOrEmpty(file.Ext) ? file.Ext : "mkv";
                 string launchedProxyUrl = "";
                 string modeLabel = "原画加速";
                 string lastErr = "";
                 bool isTranscodeStream = false;
 
-                if (is115 && net115 != null)
+                if (isBaidu && baidu != null)
+                {
+                    string bdPath = !string.IsNullOrEmpty(file.Path) ? file.Path : file.PickCode;
+                    PlayStreamInfo info = null;
+                    try
+                    {
+                        info = await baidu.GetPlayStreamAsync(file.Fid, bdPath, "auto", true).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        lastErr = ex.Message;
+                        if (store != null) store.Log("ExternalPlayer Baidu stream error: " + ex.Message);
+                    }
+                    if (info != null && info.All != null)
+                    {
+                        VideoVariant rawVar = info.All.Find(IsRawVariant);
+                        if (rawVar != null && !string.IsNullOrEmpty(rawVar.Url))
+                        {
+                            string ck = !string.IsNullOrEmpty(rawVar.Cookie) ? rawVar.Cookie : baidu.Cookie;
+                            string ua = !string.IsNullOrEmpty(rawVar.UserAgent) ? rawVar.UserAgent : BaiduClient.UA_BAIDU_DOWNLOAD;
+                            string rf = !string.IsNullOrEmpty(rawVar.Referer) ? rawVar.Referer : BaiduClient.REFERER_BAIDU;
+                            long sz = rawVar.Size > 0 ? rawVar.Size : file.Size;
+                            Func<CancellationToken, Task<string>> refreshBaidu = async delegate(CancellationToken ct)
+                            {
+                                try
+                                {
+                                    var r = await baidu.GetPlayStreamAsync(file.Fid, bdPath, "original", true, ct).ConfigureAwait(false);
+                                    if (r == null || r.All == null) return null;
+                                    var v = r.All.Find(IsRawVariant);
+                                    return v != null ? v.Url : null;
+                                }
+                                catch { return null; }
+                            };
+                            Func<CancellationToken, Task<Tuple<string, string>>> refreshAuthBaidu = async delegate(CancellationToken ct)
+                            {
+                                try
+                                {
+                                    var r = await baidu.GetPlayStreamAsync(file.Fid, bdPath, "original", true, ct).ConfigureAwait(false);
+                                    if (r == null || r.All == null) return null;
+                                    var v = r.All.Find(IsRawVariant);
+                                    if (v == null || string.IsNullOrEmpty(v.Url)) return null;
+                                    return Tuple.Create(v.Url, !string.IsNullOrEmpty(v.Cookie) ? v.Cookie : baidu.Cookie);
+                                }
+                                catch { return null; }
+                            };
+                            string candUrl = LocalStreamProxy.Instance.RegisterStream(rawVar.Url, ck, ua, rf, BaiduClient.ORIGIN_BAIDU, sz, ext, refreshBaidu, refreshAuthBaidu);
+                            var pr = await LocalStreamProxy.Instance.ProbeStreamAsync(candUrl, CancellationToken.None).ConfigureAwait(false);
+                            if (pr.Item1) launchedProxyUrl = candUrl;
+                            else
+                            {
+                                LocalStreamProxy.Instance.UnregisterStream(candUrl);
+                                lastErr = pr.Item2;
+                                if (store != null) store.Log("ExternalPlayer Baidu raw probe failed: " + pr.Item2);
+                            }
+                        }
+                        if (string.IsNullOrEmpty(launchedProxyUrl))
+                        {
+                            var hlsVar = PickBestHlsVariant(info);
+                            if (hlsVar != null)
+                            {
+                                string ck = !string.IsNullOrEmpty(hlsVar.Cookie) ? hlsVar.Cookie : baidu.Cookie;
+                                string ua = !string.IsNullOrEmpty(hlsVar.UserAgent) ? hlsVar.UserAgent : BaiduClient.UA_WEB;
+                                string rf = !string.IsNullOrEmpty(hlsVar.Referer) ? hlsVar.Referer : BaiduClient.REFERER_BAIDU;
+                                string hlsUrl = LocalStreamProxy.Instance.RegisterHlsStream(hlsVar.Url, ck, ua, rf, BaiduClient.ORIGIN_BAIDU);
+                                var pr = await LocalStreamProxy.Instance.ProbeHlsAsync(hlsUrl, CancellationToken.None).ConfigureAwait(false);
+                                if (pr.Item1)
+                                {
+                                    launchedProxyUrl = hlsUrl;
+                                    modeLabel = hlsVar.DisplayLabel + " 代理流";
+                                    isTranscodeStream = true;
+                                }
+                                else
+                                {
+                                    lastErr = pr.Item2;
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (is115 && net115 != null)
                 {
                     var info = await net115.GetPlayStreamAsync(file.Fid, "raw", true).ConfigureAwait(false);
                     VideoVariant rawVar = (info != null && info.All != null) ? info.All.Find(IsRawVariant) : null;
@@ -312,9 +393,12 @@ namespace QuarkBoxNative
                     {
                         try
                         {
-                            localSubPath = (string.Equals(bestSub.Provider, "115", StringComparison.OrdinalIgnoreCase) && net115 != null)
-                                ? await net115.DownloadSubtitleToLocalAsync(bestSub).ConfigureAwait(false)
-                                : (quark != null ? await quark.DownloadSubtitleToLocalAsync(bestSub).ConfigureAwait(false) : "");
+                            if (string.Equals(bestSub.Provider, "baidu", StringComparison.OrdinalIgnoreCase) && baidu != null)
+                                localSubPath = await baidu.DownloadSubtitleToLocalAsync(bestSub).ConfigureAwait(false);
+                            else if (string.Equals(bestSub.Provider, "115", StringComparison.OrdinalIgnoreCase) && net115 != null)
+                                localSubPath = await net115.DownloadSubtitleToLocalAsync(bestSub).ConfigureAwait(false);
+                            else
+                                localSubPath = quark != null ? await quark.DownloadSubtitleToLocalAsync(bestSub).ConfigureAwait(false) : "";
                         }
                         catch { }
                     }

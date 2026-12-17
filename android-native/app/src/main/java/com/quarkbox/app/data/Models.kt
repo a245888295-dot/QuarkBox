@@ -82,6 +82,9 @@ data class AppConfig(
     val cookies115: String = "",
     val user115: QuarkUser? = null,
     val member115: QuarkMember? = null,
+    val cookiesBaidu: String = "",
+    val userBaidu: QuarkUser? = null,
+    val memberBaidu: QuarkMember? = null,
     val scanRoots: List<ScanRoot> = emptyList(),
     val autoMatch: Boolean = true,
     val smartIntentFilter: Boolean = true,
@@ -92,7 +95,64 @@ data class AppConfig(
     val tmdbImageBase: String = "https://image.tmdb.org/t/p/w500",
     val preferTmdbScraper: Boolean = true,
     val autoCloudSync: Boolean = true,
-    val lastCloudSyncAt: Long = 0L
+    val lastCloudSyncAt: Long = 0L,
+    val duplicatePlatformChoices: Map<String, String> = emptyMap(),
+    val customFolders: List<CustomFolder> = emptyList(),
+    val deletedCustomFolders: Map<String, Long> = emptyMap()
+)
+
+data class CustomFolder(
+    val id: String,
+    val name: String,
+    val itemIds: List<String> = emptyList(),
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("name", name)
+        put("itemIds", JSONArray().apply { itemIds.forEach { put(it) } })
+        put("createdAt", createdAt)
+        put("updatedAt", updatedAt)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): CustomFolder = CustomFolder(
+            id = o.optString("id", ""),
+            name = o.optString("name", ""),
+            itemIds = o.optJSONArray("itemIds").toStringList(),
+            createdAt = o.optLong("createdAt", 0L),
+            updatedAt = o.optLong("updatedAt", 0L)
+        )
+    }
+}
+
+data class DuplicateProviderOption(
+    val provider: String,
+    val fileCount: Int,
+    val bestResolution: String = "",
+    val totalSize: Long = 0L,
+    val sampleFileName: String = ""
+)
+
+data class DuplicateConflict(
+    val conflictKey: String,
+    val itemId: String,
+    val title: String,
+    val kind: String = "movie",
+    val year: Int? = null,
+    val cover: String = "",
+    val coverRemote: String = "",
+    val defaultProvider: String = "",
+    val options: List<DuplicateProviderOption> = emptyList()
+)
+
+data class QrBaiduSessionInfo(
+    val sign: String,
+    val gid: String,
+    val qrImageUrl: String,
+    val qrUrl: String,
+    val expiresAt: Long
 )
 
 data class MediaQuality(
@@ -321,16 +381,26 @@ data class MediaItem(
     val has4K: Boolean get() = files.any { it.quality.resolution == "4K" }
     val hasHdr: Boolean get() = files.any { it.quality.hdr }
     val hasQuark: Boolean
-        get() = if (files.isNotEmpty()) files.any { !it.provider.equals("115", ignoreCase = true) }
-        else !provider.equals("115", ignoreCase = true)
+        get() = if (files.isNotEmpty()) files.any { it.provider.isBlank() || it.provider.equals("quark", ignoreCase = true) }
+        else provider.isBlank() || provider.equals("quark", ignoreCase = true)
     val has115: Boolean
         get() = if (files.isNotEmpty()) files.any { it.provider.equals("115", ignoreCase = true) }
         else provider.equals("115", ignoreCase = true)
-    val hasMultipleProviders: Boolean get() = hasQuark && has115
+    val hasBaidu: Boolean
+        get() = if (files.isNotEmpty()) files.any { it.provider.equals("baidu", ignoreCase = true) }
+        else provider.equals("baidu", ignoreCase = true)
+    private val activeProviderCount: Int
+        get() = listOf(hasQuark, has115, hasBaidu).count { it }
+    val hasMultipleProviders: Boolean get() = activeProviderCount >= 2
     val providerBadgeLabel: String
         get() = when {
-            hasQuark && has115 -> "夸克 · 115"
+            activeProviderCount >= 2 -> buildList {
+                if (hasQuark) add("夸克")
+                if (has115) add("115")
+                if (hasBaidu) add("百度")
+            }.joinToString(" · ")
             has115 -> "115"
+            hasBaidu -> "百度"
             else -> ""
         }
     val distinctEpisodeCount: Int
@@ -346,12 +416,14 @@ data class MediaItem(
         }
 
     fun displayFiles(providerFilter: String = "all"): List<MediaFile> {
-        val pool = when (providerFilter.lowercase()) {
+        val filter = providerFilter.trim().lowercase()
+        val pool = when (filter) {
             "115" -> files.filter { it.provider.equals("115", ignoreCase = true) }
-            "quark" -> files.filter { !it.provider.equals("115", ignoreCase = true) }
+            "baidu" -> files.filter { it.provider.equals("baidu", ignoreCase = true) }
+            "quark" -> files.filter { it.provider.isBlank() || it.provider.equals("quark", ignoreCase = true) }
             else -> files
         }
-        if (!isTv || !providerFilter.equals("all", ignoreCase = true)) return pool
+        if (!isTv || !filter.equals("all", ignoreCase = true)) return pool
         return MediaParser.collapseBestEpisodeAcrossProviders(pool)
     }
 

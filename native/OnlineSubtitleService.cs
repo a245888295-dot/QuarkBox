@@ -599,8 +599,11 @@ namespace QuarkBoxNative
         {
             var rawList = new List<OnlineSubtitleCandidate>();
 
-            // 1. 115 Cloud Smart Subtitles (authenticated)
-            if (file != null && string.Equals(file.Provider, "115", StringComparison.OrdinalIgnoreCase) && net115 != null && net115.HasCookie())
+            // 1. 115 Cloud Smart Subtitles (authenticated) — strictly 115 only; baidu/quark never route here
+            string provCode = file != null ? (file.Provider ?? "quark") : "quark";
+            bool is115Cloud = string.Equals(provCode, "115", StringComparison.OrdinalIgnoreCase);
+            bool isBaiduCloud = string.Equals(provCode, "baidu", StringComparison.OrdinalIgnoreCase);
+            if (is115Cloud && !isBaiduCloud && net115 != null && net115.HasCookie())
             {
                 try
                 {

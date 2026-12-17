@@ -22,7 +22,8 @@ class LibraryScanner(
     private val store: AppStore,
     private val quark: QuarkClient,
     private val netdisk115: Netdisk115Client,
-    private val metadata: MetadataService
+    private val metadata: MetadataService,
+    private val baidu: BaiduClient? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var scanJob: Job? = null
@@ -32,6 +33,13 @@ class LibraryScanner(
 
     private val _state = MutableStateFlow(ScanProgressState())
     val stateFlow: StateFlow<ScanProgressState> = _state.asStateFlow()
+
+    private val _pendingDuplicateConflicts = MutableStateFlow<List<DuplicateConflict>>(emptyList())
+    val pendingDuplicateConflicts: StateFlow<List<DuplicateConflict>> = _pendingDuplicateConflicts.asStateFlow()
+
+    fun dismissDuplicateConflicts() {
+        _pendingDuplicateConflicts.value = emptyList()
+    }
 
     val isRunning: Boolean get() = _state.value.running
 
@@ -99,6 +107,7 @@ class LibraryScanner(
     ) {
         if (!runningGuard.compareAndSet(false, true)) return
         val token = ++scanToken
+        _pendingDuplicateConflicts.value = emptyList()
         val useRoots = when {
             !roots.isNullOrEmpty() -> roots
             store.config.scanRoots.isNotEmpty() -> store.config.scanRoots
@@ -106,6 +115,7 @@ class LibraryScanner(
                 val hasQuark = store.config.cookies.contains("__puus=") || store.config.cookies.contains("__pus=")
                 if (hasQuark) add(ScanRoot("0", "夸克全部文件", "/", "quark"))
                 if (netdisk115.hasAuth()) add(ScanRoot("0", "115 全部文件", "/", "115"))
+                if (baidu?.hasAuth() == true) add(ScanRoot("0", "百度全部文件", "/", "baidu"))
                 if (isEmpty()) add(ScanRoot("0", "全部文件", "/", "quark"))
             }
         }
@@ -193,16 +203,48 @@ class LibraryScanner(
                 }
 
                 val merged: MutableList<MediaItem> = if (appendToLibrary && store.library.isNotEmpty()) {
-                    val newFids = newlyMerged.flatMap { it.files }.map { it.fid }.filter { it.isNotBlank() }.toHashSet()
+                    val newFidPairs = grouped.flatMap { it.files }
+                        .filter { it.fid.isNotBlank() }
+                        .map { providerKeyOf(it.provider) to it.fid }
+                        .toHashSet()
                     val newKeys = newlyMerged.map { it.key.lowercase() }.toHashSet()
-                    val keptExisting = store.library.filter { old ->
-                        old.key.lowercase() !in newKeys && old.files.none { it.fid in newFids }
+                    val keptExisting = store.library.mapNotNull { old ->
+                        val touchedByKey = old.key.lowercase() in newKeys
+                        val touchedByFile = old.files.any { it.fid.isNotBlank() && (providerKeyOf(it.provider) to it.fid) in newFidPairs }
+                        if (!touchedByKey && !touchedByFile) {
+                            old
+                        } else {
+                            // Drop ONLY the rescanned (provider, fid) files; preserve other cloud providers' files.
+                            val remainingFiles = old.files.filterNot { f ->
+                                f.fid.isNotBlank() && (providerKeyOf(f.provider) to f.fid) in newFidPairs
+                            }
+                            if (remainingFiles.isEmpty()) {
+                                null
+                            } else {
+                                val remainingProviders = remainingFiles.map { providerKeyOf(it.provider) }.toSet()
+                                val remainingSubs = old.subtitles.filter {
+                                    it.provider.isBlank() || providerKeyOf(it.provider) in remainingProviders
+                                }
+                                old.copy(
+                                    files = remainingFiles,
+                                    subtitles = remainingSubs,
+                                    defaultFid = remainingFiles.firstOrNull { it.fid == old.defaultFid }?.fid
+                                        ?: remainingFiles.firstOrNull()?.fid.orEmpty(),
+                                    defaultSubtitle = if (remainingSubs.none { it.fid == old.defaultSubtitle }) {
+                                        remainingSubs.firstOrNull()?.fid.orEmpty()
+                                    } else old.defaultSubtitle
+                                )
+                            }
+                        }
                     }
                     mergeDuplicateItemsByMetadata(keptExisting + newlyMerged).toMutableList()
                 } else {
                     newlyMerged.toMutableList()
                 }
 
+                val afterChoices = applyDuplicatePlatformChoices(merged.toList())
+                merged.clear()
+                merged.addAll(afterChoices)
                 store.setLibrary(merged.toList())
                 store.updateConfig { it.copy(lastScanAt = System.currentTimeMillis()) }
 
@@ -229,7 +271,9 @@ class LibraryScanner(
                 // Post-metadata smart deduplication: merge same movie/TV saved across messy duplicate folders!
                 val deduped = mergeDuplicateItemsByMetadata(merged).toMutableList()
                 reconcileUserEdits(deduped)
-                store.setLibrary(deduped.toList())
+                val finalItems = applyDuplicatePlatformChoices(deduped.toList())
+                store.setLibrary(finalItems)
+                _pendingDuplicateConflicts.value = detectCrossCloudConflicts(finalItems)
 
                 val summary = if (noiseCount > 0) {
                     "已智能归类 ${deduped.size} 部影视（自动过滤 $noiseCount 个花絮/非影视/碎片文件）"
@@ -394,7 +438,176 @@ class LibraryScanner(
     }
 
     private fun hasDifferentCloudProvider(a: MediaItem, b: MediaItem): Boolean =
-        (a.hasQuark && b.has115) || (a.has115 && b.hasQuark)
+        (a.hasQuark && (b.has115 || b.hasBaidu)) ||
+            (a.has115 && (b.hasQuark || b.hasBaidu)) ||
+            (a.hasBaidu && (b.hasQuark || b.has115))
+
+    /* ==================== Cross-Cloud Duplicate Detection ==================== */
+
+    private fun providerKeyOf(raw: String): String {
+        val t = raw.trim().lowercase()
+        return if (t.isBlank()) "quark" else t
+    }
+
+    private fun episodeSlotKey(file: MediaFile): String =
+        if (file.episode != null) "${file.season ?: 1}:${file.episode}"
+        else "u:${file.season ?: 1}"
+
+    /**
+     * Movies: duplicate conflict whenever >= 2 providers carry the title.
+     * TV: only when >= 2 providers AND at least one episode slot (season ?: 1, episode) — or
+     * an unnumbered slot — actually overlaps across providers. Complementary episodes split
+     * across clouds must NOT trigger a duplicate prompt.
+     */
+    private fun hasOverlappingCrossCloudDuplicate(item: MediaItem): Boolean {
+        if (!item.hasMultipleProviders) return false
+        val providers = LinkedHashSet<String>()
+        if (item.hasQuark) providers.add("quark")
+        if (item.has115) providers.add("115")
+        if (item.hasBaidu) providers.add("baidu")
+        if (providers.size < 2) return false
+        if (!item.isTv) return true
+        val slotOwners = HashMap<String, String>()
+        for (f in item.files) {
+            val prov = providerKeyOf(f.provider)
+            val slot = episodeSlotKey(f)
+            val prev = slotOwners[slot]
+            if (prev != null && prev != prov) return true
+            if (prev == null) slotOwners[slot] = prov
+        }
+        return false
+    }
+
+    fun detectCrossCloudConflicts(items: List<MediaItem>): List<DuplicateConflict> {
+        val out = ArrayList<DuplicateConflict>()
+        for (item in items) {
+            if (!hasOverlappingCrossCloudDuplicate(item)) continue
+            val providers = LinkedHashSet<String>()
+            if (item.hasQuark) providers.add("quark")
+            if (item.has115) providers.add("115")
+            if (item.hasBaidu) providers.add("baidu")
+            if (providers.size < 2) continue
+            val options = providers.map { prov ->
+                val pFiles = item.files.filter { fileMatchesProvider(it.provider, prov) }
+                val bestRes = pFiles.maxByOrNull { resolutionRank(it.quality.resolution) }?.quality?.resolution.orEmpty()
+                DuplicateProviderOption(
+                    provider = prov,
+                    fileCount = pFiles.size,
+                    bestResolution = bestRes,
+                    totalSize = pFiles.sumOf { it.size },
+                    sampleFileName = pFiles.firstOrNull()?.name.orEmpty()
+                )
+            }
+            val defaultProv = item.files.firstOrNull()?.provider?.ifBlank { "quark" }?.lowercase() ?: "quark"
+            out.add(
+                DuplicateConflict(
+                    conflictKey = conflictKeyFor(item),
+                    itemId = item.id,
+                    title = item.title,
+                    kind = item.kind,
+                    year = item.year ?: item.meta?.year,
+                    cover = item.coverLocal,
+                    coverRemote = item.coverRemote,
+                    defaultProvider = defaultProv,
+                    options = options
+                )
+            )
+        }
+        return out
+    }
+
+    private fun conflictKeyFor(item: MediaItem): String =
+        "conflict:" + AppStore.sha1Short(
+            "${item.key.lowercase()}|${item.kind}|${item.year ?: item.meta?.year ?: 0}",
+            16
+        )
+
+    private fun fileMatchesProvider(provider: String, target: String): Boolean = when (target) {
+        "115" -> provider.equals("115", ignoreCase = true)
+        "baidu" -> provider.equals("baidu", ignoreCase = true)
+        "quark" -> provider.isBlank() || provider.equals("quark", ignoreCase = true)
+        else -> true
+    }
+
+    private fun resolutionRank(res: String): Int = when (res.lowercase()) {
+        "4k" -> 5
+        "2k" -> 4
+        "super" -> 3
+        "high" -> 2
+        "normal" -> 1
+        "low" -> 0
+        else -> 0
+    }
+
+    /**
+     * Keeps the chosen provider's files; for TV items also keeps complementary episodes from
+     * other providers, dropping only files whose episode slot already exists on the chosen cloud.
+     */
+    private fun filterFilesForChosenProvider(item: MediaItem, chosen: String): List<MediaFile> {
+        val chosenFiles = item.files.filter { fileMatchesProvider(it.provider, chosen) }
+        if (chosenFiles.isEmpty()) return item.files
+        if (!item.isTv) return chosenFiles
+        val chosenSlots = chosenFiles.map { episodeSlotKey(it) }.toHashSet()
+        val kept = item.files.filter { f ->
+            fileMatchesProvider(f.provider, chosen) || episodeSlotKey(f) !in chosenSlots
+        }
+        return kept.ifEmpty { chosenFiles }
+    }
+
+    private fun retargetItemFiles(item: MediaItem, newFiles: List<MediaFile>, chosen: String): MediaItem {
+        val defaultFile = newFiles.firstOrNull { fileMatchesProvider(it.provider, chosen) }
+            ?: newFiles.firstOrNull()
+        val remainingProviders = newFiles.map { providerKeyOf(it.provider) }.toSet()
+        val newSubs = item.subtitles.filter {
+            it.provider.isBlank() || providerKeyOf(it.provider) in remainingProviders
+        }
+        val newDefaultSub = if (newSubs.none { it.fid == item.defaultSubtitle }) {
+            newSubs.firstOrNull()?.fid.orEmpty()
+        } else {
+            item.defaultSubtitle
+        }
+        return item.copy(
+            files = newFiles,
+            subtitles = newSubs,
+            defaultSubtitle = newDefaultSub,
+            defaultFid = defaultFile?.fid ?: item.defaultFid,
+            provider = defaultFile?.provider?.ifBlank { chosen } ?: chosen
+        )
+    }
+
+    fun applyDuplicatePlatformChoices(items: List<MediaItem>): List<MediaItem> {
+        val choices = store.config.duplicatePlatformChoices
+        if (choices.isEmpty()) return items
+        return items.mapNotNull { item ->
+            if (!item.hasMultipleProviders) return@mapNotNull item
+            val chosen = choices[conflictKeyFor(item)]?.trim()?.lowercase()
+            if (chosen.isNullOrBlank() || chosen == "all") return@mapNotNull item
+            val filteredFiles = filterFilesForChosenProvider(item, chosen)
+            if (filteredFiles.isEmpty()) return@mapNotNull item
+            retargetItemFiles(item, filteredFiles, chosen)
+        }
+    }
+
+    fun resolveDuplicateConflicts(choices: Map<String, String>, remember: Boolean) {
+        val cleaned = choices.mapValues { it.value.trim().lowercase() }
+        if (remember) {
+            store.updateDuplicatePlatformChoices(
+                store.config.duplicatePlatformChoices + cleaned,
+                persistMemory = true
+            )
+        }
+        val current = store.library
+        val filtered = current.mapNotNull { item ->
+            val ck = conflictKeyFor(item)
+            val chosen = cleaned[ck]?.ifBlank { null } ?: return@mapNotNull item
+            if (chosen == "all") return@mapNotNull item
+            val filteredFiles = filterFilesForChosenProvider(item, chosen)
+            if (filteredFiles.isEmpty()) return@mapNotNull item
+            retargetItemFiles(item, filteredFiles, chosen)
+        }
+        store.setLibrary(filtered)
+        _pendingDuplicateConflicts.value = _pendingDuplicateConflicts.value.filterNot { it.conflictKey in cleaned.keys }
+    }
 
     private fun extractComparableTitleKeys(item: MediaItem): Set<String> {
         val keys = HashSet<String>()
@@ -624,7 +837,9 @@ class LibraryScanner(
                 val matched = enrichUnmatched(currentList, missingIndices)
                 val deduped = mergeDuplicateItemsByMetadata(currentList).toMutableList()
                 reconcileUserEdits(deduped)
-                store.setLibrary(deduped.toList())
+                val finalItems = applyDuplicatePlatformChoices(deduped.toList())
+                store.setLibrary(finalItems)
+                _pendingDuplicateConflicts.value = detectCrossCloudConflicts(finalItems)
                 if (token == scanToken) {
                     runningGuard.set(false)
                     _state.value = ScanProgressState(
@@ -666,16 +881,29 @@ class LibraryScanner(
         val vKey = "$provider:$fid"
         if (!visited.add(vKey)) return
         val entries = try {
-            if (provider.equals("115", ignoreCase = true)) netdisk115.listDir(fid) else quark.listDir(fid)
+            when {
+                provider.equals("115", ignoreCase = true) -> netdisk115.listDir(fid)
+                provider.equals("baidu", ignoreCase = true) -> {
+                    val client = baidu ?: return
+                    client.listDir(fid)
+                }
+                else -> quark.listDir(fid)
+            }
         } catch (e: QuarkAuthException) {
             throw e
         } catch (e: Netdisk115AuthException) {
+            throw e
+        } catch (e: BaiduAuthException) {
             throw e
         } catch (_: Exception) {
             return
         }
 
-        val provTag = if (provider.equals("115", ignoreCase = true)) "[115] " else ""
+        val provTag = when {
+            provider.equals("115", ignoreCase = true) -> "[115] "
+            provider.equals("baidu", ignoreCase = true) -> "[百度] "
+            else -> ""
+        }
         for (e in entries) {
             val fullPath = "$prefix/${e.name}"
             val withPath = e.copy(path = fullPath, provider = provider)

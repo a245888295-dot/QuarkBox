@@ -1,36 +1,26 @@
 ﻿{
-    "tag_name":  "v2.1.0",
-    "name":  "QuarkBox v2.1.0 — 全平台稳定性、88VIP深缓冲、可移动字幕与极速刮削大更新",
-    "html_url":  "https://github.com/hongyanmo/QuarkBox/releases/tag/v2.1.0",
-    "body":  "QuarkBox v2.1.0 全平台更新：全面优化夸克 88VIP 原画直链深度缓冲与 429/503 智能退避防卡顿；新增移动端/Windows/macOS/iOS 外挂字幕自由拖动定位（TV 端保持关闭）；并发提速豆瓣/猫眼/TMDB 海报与元数据刮削；强化硬字幕/内嵌/在线单字幕防重叠；全面优化 Android TV 遥控器焦点导航与搜索输入法体验。",
+    "tag_name":  "v2.2.0",
+    "name":  "QuarkBox v2.2.0 — 新增百度网盘接入、跨云去重选择与自设计私人影院",
+    "html_url":  "https://github.com/hongyanmo/QuarkBox/releases/tag/v2.2.0",
+    "body":  "QuarkBox v2.2.0 正式更新（Windows x64 & Android / Android TV）：核心新增百度网盘接入，实现夸克 + 115 + 百度三网盘共墙、登录、目录浏览、原画直链/转码播放与代理鉴权；新增跨云重复影视资源同步选择弹窗（避免重复海报卡片并持久化偏好）；上线「自设计私人影院」自定义文件夹与拖拽整理模式（支持新建文件夹、拖拽/点选归类、拖入系列合集自动转化与封面继承）；同步修复多端视觉遮挡、窄屏挤压与交互细节问题。（macOS / iOS 暂保持 v2.1.0）",
     "draft":  false,
     "prerelease":  false,
-    "published_at":  "2026-12-15T07:10:00Z",
+    "published_at":  "2026-12-17T11:42:04Z",
     "assets":  [
                    {
-                       "name":  "QuarkBox-Windows-x64-Native-v2.1.0.zip",
-                       "browser_download_url":  "https://github.com/hongyanmo/QuarkBox/releases/download/v2.1.0/QuarkBox-Windows-x64-Native-v2.1.0.zip",
-                       "size":  47740854
+                       "name":  "QuarkBox-Windows-x64-Native-v2.2.0.zip",
+                       "browser_download_url":  "https://github.com/hongyanmo/QuarkBox/releases/download/v2.2.0/QuarkBox-Windows-x64-Native-v2.2.0.zip",
+                       "size":  47784129
                    },
                    {
-                       "name":  "QuarkBox-Android-TV-Native-v2.1.0.apk",
-                       "browser_download_url":  "https://github.com/hongyanmo/QuarkBox/releases/download/v2.1.0/QuarkBox-Android-TV-Native-v2.1.0.apk",
-                       "size":  9770979
-                   },
-                   {
-                       "name":  "QuarkBox-macOS-arm64-Native-v2.1.0.dmg",
-                       "browser_download_url":  "https://github.com/hongyanmo/QuarkBox/releases/download/v2.1.0/QuarkBox-macOS-arm64-Native-v2.1.0.dmg",
-                       "size":  0
-                   },
-                   {
-                       "name":  "QuarkBox-iOS-Native-v2.1.0.ipa",
-                       "browser_download_url":  "https://github.com/hongyanmo/QuarkBox/releases/download/v2.1.0/QuarkBox-iOS-Native-v2.1.0.ipa",
-                       "size":  0
+                       "name":  "QuarkBox-Android-TV-Native-v2.2.0.apk",
+                       "browser_download_url":  "https://github.com/hongyanmo/QuarkBox/releases/download/v2.2.0/QuarkBox-Android-TV-Native-v2.2.0.apk",
+                       "size":  9885671
                    },
                    {
                        "name":  "SHA256SUMS.txt",
-                       "browser_download_url":  "https://github.com/hongyanmo/QuarkBox/releases/download/v2.1.0/SHA256SUMS.txt",
-                       "size":  208
+                       "browser_download_url":  "https://github.com/hongyanmo/QuarkBox/releases/download/v2.2.0/SHA256SUMS.txt",
+                       "size":  209
                    }
                ]
 }

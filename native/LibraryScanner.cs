@@ -10,18 +10,21 @@ namespace QuarkBoxNative
         private readonly AppStore _store;
         private readonly QuarkClient _quark;
         private readonly Netdisk115Client _net115;
+        private readonly BaiduClient _baidu;
         private readonly MetadataService _meta;
         private CancellationTokenSource _cts;
 
         public ScanProgressState State { get; private set; }
         public event Action<ScanProgressState> ProgressChanged;
         public event Action LibraryUpdated;
+        public event Action<List<DuplicateConflict>> DuplicateConflictsDetected;
 
-        public LibraryScanner(AppStore store, QuarkClient quark, MetadataService meta, Netdisk115Client net115 = null)
+        public LibraryScanner(AppStore store, QuarkClient quark, MetadataService meta, Netdisk115Client net115 = null, BaiduClient baidu = null)
         {
             _store = store;
             _quark = quark;
             _net115 = net115;
+            _baidu = baidu;
             _meta = meta;
             State = new ScanProgressState();
         }
@@ -86,6 +89,8 @@ namespace QuarkBoxNative
                     useRoots.Add(new ScanRoot { Provider = "quark", Fid = "0", Name = "夸克全部文件", Path = "/" });
                 if (_net115 != null && _net115.HasCookie())
                     useRoots.Add(new ScanRoot { Provider = "115", Fid = "0", Name = "115 全部文件", Path = "/" });
+                if (_baidu != null && _baidu.HasAuth())
+                    useRoots.Add(new ScanRoot { Provider = "baidu", Fid = "/", Name = "百度全部文件", Path = "/" });
                 if (useRoots.Count == 0)
                     useRoots.Add(new ScanRoot { Provider = "quark", Fid = "0", Name = "全部文件", Path = "/" });
             }
@@ -103,8 +108,18 @@ namespace QuarkBoxNative
                 {
                     ct.ThrowIfCancellationRequested();
                     string prov = string.IsNullOrEmpty(root.Provider) ? "quark" : root.Provider;
-                    if (prov == "115" && (_net115 == null || !_net115.HasCookie())) continue;
-                    if (prov != "115" && (_quark == null || !_quark.HasCookie())) continue;
+                    if (prov == "115")
+                    {
+                        if (_net115 == null || !_net115.HasCookie()) continue;
+                    }
+                    else if (prov == "baidu")
+                    {
+                        if (_baidu == null || !_baidu.HasAuth()) continue;
+                    }
+                    else
+                    {
+                        if (_quark == null || !_quark.HasCookie()) continue;
+                    }
                     await WalkDirAsync(prov, root.Fid, root.Path == "/" ? "" : root.Path.TrimEnd('/'), visited, videos, subs, ct).ConfigureAwait(false);
                 }
 
@@ -115,6 +130,7 @@ namespace QuarkBoxNative
                 string rootName = useRoots.Count == 1 ? useRoots[0].Name : "多个目录";
                 var grpRes = MediaParser.GroupMediaWithIntent(videos, subs, rootName, true);
                 var grouped = MergeDuplicateItemsByMeta(grpRes.Items);
+                ApplyDuplicatePlatformChoices(grouped, _store.Config.DuplicatePlatformChoices);
                 int noiseCount = grpRes.FilteredNoiseCount;
 
                 // Self-healing metadata preservation + 100% permanent protection for ManualLocked items!
@@ -177,31 +193,8 @@ namespace QuarkBoxNative
                 {
                 if (appendToLibrary && _store.Library.Count > 0)
                 {
-                    var newFids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    var newKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var g in grouped)
-                    {
-                        if (!string.IsNullOrEmpty(g.Key)) newKeys.Add(g.Key);
-                        if (g.Files != null)
-                        {
-                            foreach (var gf in g.Files) if (!string.IsNullOrEmpty(gf.Fid)) newFids.Add(gf.Fid);
-                        }
-                    }
-                    var combined = new List<MediaItem>();
-                    foreach (var old in _store.Library)
-                    {
-                        bool overlap = (!string.IsNullOrEmpty(old.Key) && newKeys.Contains(old.Key));
-                        if (!overlap && old.Files != null)
-                        {
-                            foreach (var of in old.Files)
-                            {
-                                if (!string.IsNullOrEmpty(of.Fid) && newFids.Contains(of.Fid)) { overlap = true; break; }
-                            }
-                        }
-                        if (!overlap) combined.Add(old);
-                    }
-                    combined.AddRange(grouped);
-                    grouped = MergeDuplicateItemsByMeta(combined);
+                    grouped = MergeAppendScanResults(_store.Library, grouped);
+                    ApplyDuplicatePlatformChoices(grouped, _store.Config.DuplicatePlatformChoices);
                 }
 
                 _store.Library.Clear();
@@ -222,6 +215,15 @@ namespace QuarkBoxNative
                     SaveAndNotify();
                 int finalCount;
                 lock (_store.LibraryLock) { finalCount = _store.Library.Count; }
+
+                List<MediaItem> conflictSource;
+                lock (_store.LibraryLock) { conflictSource = new List<MediaItem>(_store.Library); }
+                var conflicts = DetectCrossCloudConflicts(conflictSource, _store.Config.DuplicatePlatformChoices);
+                if (conflicts.Count > 0)
+                {
+                    var h = DuplicateConflictsDetected;
+                    if (h != null) { try { h(conflicts); } catch { } }
+                }
 
                 State.Running = false;
                 State.Phase = "done";
@@ -246,6 +248,60 @@ namespace QuarkBoxNative
                 State.Message = "扫描失败：" + ex.Message;
                 Emit();
             }
+        }
+
+        private static List<MediaItem> MergeAppendScanResults(List<MediaItem> existingLibrary, List<MediaItem> newScanned)
+        {
+            if (newScanned == null) newScanned = new List<MediaItem>();
+            var newPairSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var g in newScanned)
+            {
+                if (g == null || g.Files == null) continue;
+                foreach (var gf in g.Files)
+                {
+                    if (gf == null || string.IsNullOrEmpty(gf.Fid)) continue;
+                    newPairSet.Add(NormalizeProvider(gf.Provider) + ":" + gf.Fid);
+                }
+            }
+            var combined = new List<MediaItem>();
+            if (existingLibrary != null)
+            {
+                foreach (var old in existingLibrary)
+                {
+                    if (old == null) continue;
+                    if (old.Files == null || old.Files.Count == 0)
+                    {
+                        combined.Add(old);
+                        continue;
+                    }
+                    var keptFiles = new List<MediaFile>();
+                    foreach (var of in old.Files)
+                    {
+                        if (of == null) continue;
+                        bool covered = !string.IsNullOrEmpty(of.Fid) &&
+                            newPairSet.Contains(NormalizeProvider(of.Provider) + ":" + of.Fid);
+                        if (!covered) keptFiles.Add(of);
+                    }
+                    if (keptFiles.Count == 0) continue;
+                    if (keptFiles.Count != old.Files.Count)
+                    {
+                        old.Files = keptFiles;
+                        bool hasDefault = false;
+                        foreach (var kf in keptFiles)
+                        {
+                            if (kf != null && kf.Fid == old.DefaultFid) { hasDefault = true; break; }
+                        }
+                        if (!hasDefault)
+                        {
+                            old.DefaultFid = keptFiles[0].Fid;
+                            old.Provider = NormalizeProvider(keptFiles[0].Provider);
+                        }
+                    }
+                    combined.Add(old);
+                }
+            }
+            combined.AddRange(newScanned);
+            return MergeDuplicateItemsByMeta(combined);
         }
 
         public static List<MediaItem> MergeDuplicateItemsByMeta(List<MediaItem> items)
@@ -394,7 +450,258 @@ namespace QuarkBoxNative
 
         private static bool HasDifferentCloudProvider(MediaItem a, MediaItem b)
         {
-            return (a.HasQuark && b.Has115) || (a.Has115 && b.HasQuark);
+            var provs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            CollectProviders(a, provs);
+            CollectProviders(b, provs);
+            return provs.Count >= 2;
+        }
+
+        private static string NormalizeProvider(string p)
+        {
+            if (string.IsNullOrEmpty(p)) return "quark";
+            return p.Trim().ToLowerInvariant();
+        }
+
+        private static void CollectProviders(MediaItem item, HashSet<string> set)
+        {
+            if (item == null) return;
+            bool any = false;
+            if (item.Files != null)
+            {
+                foreach (var f in item.Files)
+                {
+                    if (f == null) continue;
+                    any = true;
+                    set.Add(NormalizeProvider(f.Provider));
+                }
+            }
+            if (!any) set.Add(NormalizeProvider(item.Provider));
+        }
+
+        public static string BuildDuplicateConflictKey(MediaItem item)
+        {
+            if (item == null) return "";
+            string kind = string.Equals(item.Kind, "tv", StringComparison.OrdinalIgnoreCase) ? "tv" : "movie";
+            string rawTitle = item.Title;
+            if (string.IsNullOrWhiteSpace(rawTitle) && item.Meta != null) rawTitle = item.Meta.Title;
+            if (string.IsNullOrWhiteSpace(rawTitle)) rawTitle = item.RawTitle;
+            string norm = MediaParser.NormalizeKey(MetadataService.StripSeasonSuffix(rawTitle ?? ""));
+            int? year = item.Year;
+            if (!year.HasValue && item.Meta != null) year = item.Meta.Year;
+            return kind + "|" + norm + "|" + (year.HasValue ? year.Value.ToString() : "");
+        }
+
+        public static bool HasOverlappingCrossCloudDuplicate(MediaItem item)
+        {
+            if (item == null) return false;
+            var provs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            CollectProviders(item, provs);
+            if (provs.Count < 2) return false;
+            if (!string.Equals(item.Kind, "tv", StringComparison.OrdinalIgnoreCase)) return true;
+            if (item.Files == null || item.Files.Count == 0) return false;
+
+            var slotProviders = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in item.Files)
+            {
+                if (f == null) continue;
+                string prov = NormalizeProvider(f.Provider);
+                string slot;
+                if (f.Episode.HasValue) slot = "e:" + (f.Season ?? 1) + ":" + f.Episode.Value;
+                else slot = "s:" + (f.Season ?? 1) + ":*";
+                HashSet<string> bucket;
+                if (!slotProviders.TryGetValue(slot, out bucket))
+                {
+                    bucket = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    slotProviders[slot] = bucket;
+                }
+                bucket.Add(prov);
+            }
+            foreach (var kv in slotProviders)
+            {
+                if (kv.Value.Count >= 2) return true;
+            }
+            return false;
+        }
+
+        private static int ResolutionRank(string res)
+        {
+            switch ((res ?? "").ToLowerInvariant())
+            {
+                case "raw":
+                case "original":
+                case "4k": return 5;
+                case "2k": return 4;
+                case "super": return 3;
+                case "high": return 2;
+                case "normal": return 1;
+                case "low": return 0;
+                default: return 0;
+            }
+        }
+
+        public static List<DuplicateConflict> DetectCrossCloudConflicts(List<MediaItem> items, Dictionary<string, string> savedChoices)
+        {
+            var conflicts = new List<DuplicateConflict>();
+            if (items == null) return conflicts;
+            foreach (var item in items)
+            {
+                if (item == null) continue;
+                if (!HasOverlappingCrossCloudDuplicate(item)) continue;
+
+                var options = new Dictionary<string, DuplicateProviderOption>(StringComparer.OrdinalIgnoreCase);
+                if (item.Files != null)
+                {
+                    foreach (var f in item.Files)
+                    {
+                        if (f == null) continue;
+                        string prov = NormalizeProvider(f.Provider);
+                        DuplicateProviderOption opt;
+                        if (!options.TryGetValue(prov, out opt))
+                        {
+                            opt = new DuplicateProviderOption { Provider = prov };
+                            options[prov] = opt;
+                        }
+                        opt.FileCount++;
+                        opt.TotalSize += f.Size;
+                        string res = f.Quality != null ? (f.Quality.Resolution ?? "") : "";
+                        if (ResolutionRank(res) > ResolutionRank(opt.BestResolution)) opt.BestResolution = res;
+                        if (string.IsNullOrEmpty(opt.SampleFileName)) opt.SampleFileName = f.Name ?? "";
+                    }
+                }
+                if (options.Count < 2) continue;
+
+                string key = BuildDuplicateConflictKey(item);
+                var conflict = new DuplicateConflict
+                {
+                    ConflictKey = key,
+                    ItemId = item.Id ?? "",
+                    Title = item.DisplayTitle ?? "",
+                    Kind = string.Equals(item.Kind, "tv", StringComparison.OrdinalIgnoreCase) ? "tv" : "movie",
+                    Year = item.Year ?? (item.Meta != null ? item.Meta.Year : null),
+                    Cover = item.Cover ?? "",
+                    CoverRemote = item.CoverRemote ?? "",
+                    Options = new List<DuplicateProviderOption>(options.Values)
+                };
+
+                DuplicateProviderOption best = null;
+                foreach (var opt in conflict.Options)
+                {
+                    if (best == null) { best = opt; continue; }
+                    int ra = ResolutionRank(opt.BestResolution), rb = ResolutionRank(best.BestResolution);
+                    if (ra > rb || (ra == rb && opt.TotalSize > best.TotalSize)) best = opt;
+                }
+                conflict.DefaultProvider = best != null ? best.Provider : "";
+
+                string saved = "";
+                if (savedChoices != null && !string.IsNullOrEmpty(key))
+                {
+                    if (!savedChoices.TryGetValue(key, out saved))
+                    {
+                        foreach (var kv in savedChoices)
+                        {
+                            if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)) { saved = kv.Value; break; }
+                        }
+                    }
+                }
+                if (!string.IsNullOrEmpty(saved))
+                {
+                    string s = NormalizeProvider(saved);
+                    if (options.ContainsKey(s)) conflict.DefaultProvider = s;
+                }
+                conflicts.Add(conflict);
+            }
+            return conflicts;
+        }
+
+        public static int ApplyDuplicatePlatformChoices(List<MediaItem> items, Dictionary<string, string> choices)
+        {
+            if (items == null || choices == null || choices.Count == 0) return 0;
+            int changed = 0;
+            foreach (var item in items)
+            {
+                if (item == null || item.Files == null || item.Files.Count == 0) continue;
+                string key = BuildDuplicateConflictKey(item);
+                string chosen = "";
+                if (!string.IsNullOrEmpty(key))
+                {
+                    if (!choices.TryGetValue(key, out chosen))
+                    {
+                        foreach (var kv in choices)
+                        {
+                            if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)) { chosen = kv.Value; break; }
+                        }
+                    }
+                }
+                if (string.IsNullOrEmpty(chosen)) continue;
+                string prov = NormalizeProvider(chosen);
+                if (prov != "quark" && prov != "115" && prov != "baidu") continue;
+
+                bool hasChosen = false;
+                foreach (var f in item.Files)
+                {
+                    if (f != null && NormalizeProvider(f.Provider) == prov) { hasChosen = true; break; }
+                }
+                if (!hasChosen) continue;
+
+                bool isTv = string.Equals(item.Kind, "tv", StringComparison.OrdinalIgnoreCase);
+                HashSet<string> provSlots = null;
+                bool provHasUnnumbered = false;
+                if (isTv)
+                {
+                    provSlots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var pf in item.Files)
+                    {
+                        if (pf == null) continue;
+                        if (NormalizeProvider(pf.Provider) != prov) continue;
+                        if (pf.Episode.HasValue) provSlots.Add((pf.Season ?? 1) + ":" + pf.Episode.Value);
+                        else provHasUnnumbered = true;
+                    }
+                }
+                int removedFiles = item.Files.RemoveAll(delegate(MediaFile f)
+                {
+                    if (f == null) return false;
+                    if (NormalizeProvider(f.Provider) == prov) return false;
+                    if (!isTv) return true;
+                    if (f.Episode.HasValue) return provSlots.Contains((f.Season ?? 1) + ":" + f.Episode.Value);
+                    return provHasUnnumbered;
+                });
+                bool subsChanged = false;
+                if (item.Subtitles != null && item.Subtitles.Count > 0)
+                {
+                    var liveProvs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var lf in item.Files) if (lf != null) liveProvs.Add(NormalizeProvider(lf.Provider));
+                    int removedSubs = item.Subtitles.RemoveAll(delegate(SubtitleTrack s)
+                    {
+                        return s == null || !liveProvs.Contains(NormalizeProvider(s.Provider));
+                    });
+                    subsChanged = removedSubs > 0;
+                }
+                if (removedFiles > 0 || subsChanged)
+                {
+                    if (item.Files.Count > 0)
+                    {
+                        MediaFile chosenFile = item.Files.Find(delegate(MediaFile f)
+                        {
+                            return f != null && NormalizeProvider(f.Provider) == prov;
+                        });
+                        if (chosenFile == null) chosenFile = item.Files[0];
+                        item.DefaultFid = chosenFile.Fid;
+                        item.Provider = NormalizeProvider(chosenFile.Provider);
+                    }
+                    if (item.Subtitles != null && item.Subtitles.Count == 0)
+                    {
+                        item.DefaultSubtitle = "";
+                    }
+                    else if (item.Subtitles != null && item.Subtitles.Count > 0 &&
+                        !string.IsNullOrEmpty(item.DefaultSubtitle) &&
+                        !item.Subtitles.Exists(delegate(SubtitleTrack s) { return s != null && s.Fid == item.DefaultSubtitle; }))
+                    {
+                        item.DefaultSubtitle = item.Subtitles[0].Fid;
+                    }
+                    changed++;
+                }
+            }
+            return changed;
         }
 
         private static HashSet<string> ExtractComparableTitleKeys(MediaItem item)
@@ -526,14 +833,30 @@ namespace QuarkBoxNative
             }
 
             var seenSubs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var liveProvs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (target.Files != null && target.Files.Count > 0)
+            {
+                foreach (var tf in target.Files) if (tf != null) liveProvs.Add(NormalizeProvider(tf.Provider));
+            }
+            if (target.Subtitles != null && liveProvs.Count > 0)
+            {
+                target.Subtitles.RemoveAll(delegate(SubtitleTrack s)
+                {
+                    return s == null || !liveProvs.Contains(NormalizeProvider(s.Provider));
+                });
+            }
             foreach (var s in target.Subtitles)
-                seenSubs.Add((string.IsNullOrEmpty(s.Provider) ? "quark" : s.Provider) + ":" + s.Fid);
+                seenSubs.Add(NormalizeProvider(s.Provider) + ":" + s.Fid);
             foreach (var s in src.Subtitles)
             {
-                string sk = (string.IsNullOrEmpty(s.Provider) ? "quark" : s.Provider) + ":" + s.Fid;
+                if (s == null) continue;
+                if (liveProvs.Count > 0 && !liveProvs.Contains(NormalizeProvider(s.Provider))) continue;
+                string sk = NormalizeProvider(s.Provider) + ":" + s.Fid;
                 if (seenSubs.Add(sk)) target.Subtitles.Add(s);
             }
-            if (string.IsNullOrEmpty(target.DefaultSubtitle) && target.Subtitles.Count > 0)
+            if (target.Subtitles.Count > 0 &&
+                (string.IsNullOrEmpty(target.DefaultSubtitle) ||
+                 !target.Subtitles.Exists(delegate(SubtitleTrack s) { return s != null && s.Fid == target.DefaultSubtitle; })))
                 target.DefaultSubtitle = target.Subtitles[0].Fid;
         }
 
@@ -552,15 +875,22 @@ namespace QuarkBoxNative
             List<QuarkFileEntry> entries;
             try
             {
-                entries = provider == "115"
-                    ? await _net115.ListDirAsync(fid, ct).ConfigureAwait(false)
-                    : await _quark.ListDirAsync(fid, ct).ConfigureAwait(false);
+                if (provider == "115")
+                    entries = await _net115.ListDirAsync(fid, ct).ConfigureAwait(false);
+                else if (provider == "baidu")
+                    entries = await _baidu.ListDirAsync(fid, ct).ConfigureAwait(false);
+                else
+                    entries = await _quark.ListDirAsync(fid, ct).ConfigureAwait(false);
             }
             catch (QuarkAuthException)
             {
                 throw;
             }
             catch (Netdisk115AuthException)
+            {
+                throw;
+            }
+            catch (BaiduAuthException)
             {
                 throw;
             }
@@ -578,7 +908,8 @@ namespace QuarkBoxNative
                 {
                     if (string.Equals(e.Name, QuarkClient.SYNC_FOLDER_NAME, StringComparison.OrdinalIgnoreCase))
                         continue;
-                    State.Message = "正在扫描 (" + (provider == "115" ? "115" : "夸克") + ")：" + e.Name;
+                    string provLabel = provider == "115" ? "115" : (provider == "baidu" ? "百度" : "夸克");
+                    State.Message = "正在扫描 (" + provLabel + ")：" + e.Name;
                     Emit();
                     await WalkDirAsync(provider, e.Fid, e.Path, visited, videos, subs, ct).ConfigureAwait(false);
                 }

@@ -19,6 +19,15 @@ namespace QuarkBoxNative
 
         public static Dictionary<string, object> BuildExportDict(AppStore store)
         {
+            if (store == null) return new Dictionary<string, object>();
+            lock (store.LibraryLock)
+            {
+                return BuildExportDictCore(store);
+            }
+        }
+
+        private static Dictionary<string, object> BuildExportDictCore(AppStore store)
+        {
             var roots = new List<Dictionary<string, object>>();
             if (store.Config != null && store.Config.ScanRoots != null)
             {
@@ -171,13 +180,54 @@ namespace QuarkBoxNative
                 }
             }
 
+            // Custom folders (user-curated collections) — never includes any credentials
+            var foldersOut = new List<Dictionary<string, object>>();
+            if (store.Config != null && store.Config.CustomFolders != null)
+            {
+                foreach (var f in store.Config.CustomFolders)
+                {
+                    if (f == null) continue;
+                    foldersOut.Add(new Dictionary<string, object>
+                    {
+                        { "id", f.Id ?? "" },
+                        { "name", f.Name ?? "" },
+                        { "itemIds", f.ItemIds ?? new List<string>() },
+                        { "createdAt", f.CreatedAt },
+                        { "updatedAt", f.UpdatedAt }
+                    });
+                }
+            }
+
+            // Cross-cloud duplicate provider choices (conflictKey -> provider)
+            var dupChoicesOut = new Dictionary<string, object>();
+            if (store.Config != null && store.Config.DuplicatePlatformChoices != null)
+            {
+                foreach (var kv in store.Config.DuplicatePlatformChoices)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key)) dupChoicesOut[kv.Key] = kv.Value ?? "";
+                }
+            }
+
+            // Tombstones for deleted custom folders (folderId -> deletedAt ms)
+            var deletedFoldersOut = new Dictionary<string, object>();
+            if (store.Config != null && store.Config.DeletedCustomFolders != null)
+            {
+                foreach (var kv in store.Config.DeletedCustomFolders)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key)) deletedFoldersOut[kv.Key] = kv.Value;
+                }
+            }
+
             return new Dictionary<string, object>
             {
                 { "schema", SchemaVersion },
                 { "exportedAt", JsonHelper.NowMs() },
                 { "scanRoots", roots },
                 { "library", libList },
-                { "progress", progObj }
+                { "progress", progObj },
+                { "customFolders", foldersOut },
+                { "deletedCustomFolders", deletedFoldersOut },
+                { "duplicatePlatformChoices", dupChoicesOut }
             };
         }
 
@@ -294,6 +344,8 @@ namespace QuarkBoxNative
             var root = js.Deserialize<Dictionary<string, object>>(jsonText);
             if (root == null)
                 throw new InvalidOperationException("同步 JSON 格式无效");
+            long nowMs = JsonHelper.NowMs();
+            long maxValid = nowMs + 10L * 60L * 1000L;
 
             // 1. Merge ScanRoots
             var incomingRoots = new List<ScanRoot>();
@@ -315,6 +367,9 @@ namespace QuarkBoxNative
 
             // 2. Smart merge library
             int mergedCount = 0;
+            int progCount = 0;
+            lock (store.LibraryLock)
+            {
             var existingById = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var existingByKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < store.Library.Count; i++)
@@ -354,7 +409,6 @@ namespace QuarkBoxNative
             }
 
             // 3. Merge progress (supports both Windows nested {lastFid, lastAt, files} and Android {fid, positionMs, durationMs, updatedAt})
-            int progCount = 0;
             var pDict = JsonHelper.Dict(root, "progress");
             if (pDict != null)
             {
@@ -366,32 +420,44 @@ namespace QuarkBoxNative
                     if (pd.ContainsKey("files"))
                     {
                         long incAt = JsonHelper.Long(pd, "lastAt");
+                        string incLastFid = JsonHelper.Str(pd, "lastFid");
                         ItemProgress curIp;
-                        if (!store.Progress.TryGetValue(itemId, out curIp) || incAt > curIp.LastAt)
+                        bool created = false;
+                        if (!store.Progress.TryGetValue(itemId, out curIp))
                         {
-                            var ip = new ItemProgress
+                            curIp = new ItemProgress { LastFid = incLastFid, LastAt = incAt };
+                            store.Progress[itemId] = curIp;
+                            created = true;
+                        }
+                        bool itemChanged = created;
+                        if (incAt > curIp.LastAt)
+                        {
+                            curIp.LastAt = incAt;
+                            if (!string.IsNullOrEmpty(incLastFid)) curIp.LastFid = incLastFid;
+                            itemChanged = true;
+                        }
+                        var files = JsonHelper.Dict(pd, "files");
+                        if (files != null)
+                        {
+                            foreach (var fkv in files)
                             {
-                                LastFid = JsonHelper.Str(pd, "lastFid"),
-                                LastAt = incAt
-                            };
-                            var files = JsonHelper.Dict(pd, "files");
-                            if (files != null)
-                            {
-                                foreach (var fkv in files)
+                                var fd = fkv.Value as Dictionary<string, object>;
+                                if (fd == null) continue;
+                                var incFp = new FileProgress
                                 {
-                                    var fd = fkv.Value as Dictionary<string, object>;
-                                    if (fd == null) continue;
-                                    ip.Files[fkv.Key] = new FileProgress
-                                    {
-                                        Time = JsonHelper.Double(fd, "time"),
-                                        Duration = JsonHelper.Double(fd, "duration"),
-                                        At = JsonHelper.Long(fd, "at")
-                                    };
+                                    Time = JsonHelper.Double(fd, "time"),
+                                    Duration = JsonHelper.Double(fd, "duration"),
+                                    At = JsonHelper.Long(fd, "at")
+                                };
+                                FileProgress curFp;
+                                if (!curIp.Files.TryGetValue(fkv.Key, out curFp) || incFp.At > curFp.At)
+                                {
+                                    curIp.Files[fkv.Key] = incFp;
+                                    itemChanged = true;
                                 }
                             }
-                            store.Progress[itemId] = ip;
-                            progCount++;
                         }
+                        if (itemChanged) progCount++;
                     }
                     else
                     {
@@ -417,6 +483,85 @@ namespace QuarkBoxNative
                                 progCount++;
                             }
                         }
+                    }
+                }
+            }
+            }
+
+            // 4 & 5. Merge custom folders and duplicate platform choices under ConfigLock
+            lock (store.ConfigLock)
+            {
+                if (store.Config.CustomFolders == null)
+                    store.Config.CustomFolders = new List<CustomFolder>();
+                if (store.Config.DeletedCustomFolders == null)
+                    store.Config.DeletedCustomFolders = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+                // 4a. Merge incoming tombstones keeping max timestamp per folder id
+                var incDeleted = JsonHelper.Dict(root, "deletedCustomFolders");
+                if (incDeleted != null)
+                {
+                    foreach (var kv in incDeleted)
+                    {
+                        if (string.IsNullOrEmpty(kv.Key)) continue;
+                        long ts = 0;
+                        if (kv.Value != null) long.TryParse(Convert.ToString(kv.Value), out ts);
+                        if (ts > maxValid) ts = maxValid;
+                        long curTs;
+                        if (!store.Config.DeletedCustomFolders.TryGetValue(kv.Key, out curTs) || ts > curTs)
+                            store.Config.DeletedCustomFolders[kv.Key] = ts;
+                    }
+                }
+
+                // 4b. Remove local folders whose tombstone deletedAt >= folder.UpdatedAt
+                var tombMap = store.Config.DeletedCustomFolders;
+                store.Config.CustomFolders.RemoveAll(delegate(CustomFolder f)
+                {
+                    if (f == null || string.IsNullOrEmpty(f.Id)) return false;
+                    if (f.UpdatedAt > maxValid) f.UpdatedAt = maxValid;
+                    long delAt;
+                    if (!tombMap.TryGetValue(f.Id, out delAt)) return false;
+                    if (delAt > maxValid) delAt = maxValid;
+                    return delAt > 0 && delAt >= f.UpdatedAt;
+                });
+
+                foreach (var fObj in JsonHelper.List(root, "customFolders"))
+                {
+                    var fd = fObj as Dictionary<string, object>;
+                    if (fd == null) continue;
+                    string fid = JsonHelper.Str(fd, "id");
+                    if (string.IsNullOrEmpty(fid)) continue;
+                    var inc = new CustomFolder
+                    {
+                        Id = fid,
+                        Name = JsonHelper.Str(fd, "name"),
+                        ItemIds = JsonHelper.StrList(fd, "itemIds"),
+                        CreatedAt = JsonHelper.Long(fd, "createdAt"),
+                        UpdatedAt = JsonHelper.Long(fd, "updatedAt")
+                    };
+                    if (inc.UpdatedAt > maxValid) inc.UpdatedAt = maxValid;
+                    if (inc.CreatedAt > maxValid) inc.CreatedAt = maxValid;
+                    long tomb;
+                    if (tombMap.TryGetValue(inc.Id, out tomb) && tomb > 0 && tomb >= inc.UpdatedAt) continue;
+                    CustomFolder cur = null;
+                    foreach (var ef in store.Config.CustomFolders)
+                    {
+                        if (ef != null && string.Equals(ef.Id, inc.Id, StringComparison.OrdinalIgnoreCase)) { cur = ef; break; }
+                    }
+                    if (cur == null) store.Config.CustomFolders.Add(inc);
+                    else if (inc.UpdatedAt > cur.UpdatedAt) store.Config.CustomFolders[store.Config.CustomFolders.IndexOf(cur)] = inc;
+                }
+
+                // 5. Merge duplicate platform choices (incoming overrides existing for shared keys)
+                var dupDict = JsonHelper.Dict(root, "duplicatePlatformChoices");
+                if (dupDict != null)
+                {
+                    if (store.Config.DuplicatePlatformChoices == null)
+                        store.Config.DuplicatePlatformChoices = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var kv in dupDict)
+                    {
+                        if (string.IsNullOrEmpty(kv.Key)) continue;
+                        string val = kv.Value == null ? "" : Convert.ToString(kv.Value);
+                        if (!string.IsNullOrEmpty(val)) store.Config.DuplicatePlatformChoices[kv.Key] = val;
                     }
                 }
             }

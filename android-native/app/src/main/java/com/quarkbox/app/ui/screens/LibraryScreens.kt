@@ -1,22 +1,32 @@
 package com.quarkbox.app.ui.screens
 
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -41,14 +51,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.DriveFileRenameOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Person
@@ -63,6 +77,8 @@ import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -82,13 +98,16 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,14 +117,27 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextRange
@@ -114,11 +146,21 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.quarkbox.app.BuildConfig
+import com.quarkbox.app.QuarkBoxApp
 import com.quarkbox.app.data.AppConfig
 import com.quarkbox.app.data.AppStore
 import com.quarkbox.app.data.AppUpdateInfo
+import com.quarkbox.app.data.BaiduClient
+import com.quarkbox.app.data.CustomFolder
+import com.quarkbox.app.data.DuplicateConflict
+import com.quarkbox.app.data.DuplicateProviderOption
 import com.quarkbox.app.data.ExternalPlayerOption
 import com.quarkbox.app.data.MediaItem
 import com.quarkbox.app.data.MediaParser
@@ -166,6 +208,18 @@ enum class LibrarySort(val label: String) {
     TITLE("影片名称")
 }
 
+internal fun providerBadge(provider: String): String = when (provider.lowercase()) {
+    "115" -> "[115]"
+    "baidu" -> "[百度]"
+    else -> "[夸克]"
+}
+
+internal fun providerDisplayName(provider: String): String = when (provider.lowercase()) {
+    "115" -> "115"
+    "baidu" -> "百度"
+    else -> "夸克"
+}
+
 @Composable
 fun HomeLibraryScreen(
     library: List<MediaItem>,
@@ -178,6 +232,10 @@ fun HomeLibraryScreen(
     contentFocusRequester: FocusRequester? = null,
     isVisible: Boolean = true,
     restoreFocusToken: Int = 0,
+    cinemaDesignMode: Boolean = false,
+    onToggleCinemaDesignMode: () -> Unit = {},
+    onOpenCustomFolder: (CustomFolder) -> Unit = {},
+    onStatusMessage: (String) -> Unit = {},
     onLoginClick: () -> Unit,
     onChooseFolders: () -> Unit,
     onSyncNow: () -> Unit,
@@ -196,6 +254,34 @@ fun HomeLibraryScreen(
     var activeCollectionId by remember { mutableStateOf<String?>(null) }
     var quickActionItem by remember { mutableStateOf<MediaItem?>(null) }
     var pendingDeleteItem by remember { mutableStateOf<MediaItem?>(null) }
+    var showNewFolderDialog by remember { mutableStateOf(false) }
+    var pendingCreateFolderForItem by remember { mutableStateOf<MediaItem?>(null) }
+    var renameFolderTarget by remember { mutableStateOf<CustomFolder?>(null) }
+    var deleteFolderTarget by remember { mutableStateOf<CustomFolder?>(null) }
+    var assignItemTarget by remember { mutableStateOf<MediaItem?>(null) }
+    var dragItem by remember { mutableStateOf<MediaItem?>(null) }
+    var dragOffset by remember { mutableStateOf(Offset.Zero) }
+    var containerRootPos by remember { mutableStateOf(Offset.Zero) }
+    var hoverFolderId by remember { mutableStateOf<String?>(null) }
+    var hoverCollectionId by remember { mutableStateOf<String?>(null) }
+    var hoverDockNewFolder by remember { mutableStateOf(false) }
+    var newFolderDockBounds by remember { mutableStateOf(Rect.Zero) }
+    val dockFolderBounds = remember { mutableStateMapOf<String, Rect>() }
+    val folderBounds = remember { mutableStateMapOf<String, Rect>() }
+    val collectionBounds = remember { mutableStateMapOf<String, Rect>() }
+    LaunchedEffect(cinemaDesignMode, isVisible) {
+        dragItem = null
+        dragOffset = Offset.Zero
+        hoverFolderId = null
+        hoverCollectionId = null
+        hoverDockNewFolder = false
+        if (!cinemaDesignMode) {
+            newFolderDockBounds = Rect.Zero
+            dockFolderBounds.clear()
+        }
+    }
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val view = LocalView.current
@@ -269,10 +355,14 @@ fun HomeLibraryScreen(
             .take(5)
     }
 
-    val filtered = remember(library, searchQuery, activeFilter, activeSort) {
+    val folderedItemIds = remember(config.customFolders) {
+        config.customFolders.flatMap { it.itemIds }.toSet()
+    }
+    val filtered = remember(library, searchQuery, activeFilter, activeSort, folderedItemIds) {
         val q = searchQuery.trim().lowercase()
         library
             .asSequence()
+            .filter { item -> q.isNotEmpty() || item.id !in folderedItemIds }
             .filter { item ->
                 when (activeFilter) {
                     LibraryFilter.ALL -> true
@@ -307,6 +397,18 @@ fun HomeLibraryScreen(
         MediaParser.buildLibraryDisplayEntries(filtered, enableCols)
     }
 
+    val customFolders = config.customFolders
+    val liveLibraryIds = remember(library) { library.map { it.id }.toSet() }
+    val folderCoverById = remember(customFolders, library) {
+        customFolders.associate { f -> f.id to store.getFolderCoverItem(f) }
+    }
+    val allCollections = remember(library, folderedItemIds) {
+        MediaParser.buildLibraryDisplayEntries(library.filter { it.id !in folderedItemIds }, true)
+            .mapNotNull { it.collection }
+    }
+    val currentFoldersState by rememberUpdatedState(customFolders)
+    val currentCollectionsState by rememberUpdatedState(allCollections)
+
     val hPad = adaptive.horizontalPadding
 
     // Dedicated Movie Series Collection Drill-Down Screen
@@ -331,6 +433,11 @@ fun HomeLibraryScreen(
             hideSoftKeyboard(view, clearViewFocus = false)
         }
     }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { containerRootPos = it.positionInRoot() }
+    ) {
     if (openedCol != null) {
         HomeCollectionDrillDown(
             openedCol = openedCol,
@@ -338,16 +445,22 @@ fun HomeLibraryScreen(
             store = store,
             adaptive = adaptive,
             isVisible = isVisible,
+            cinemaDesignMode = cinemaDesignMode,
             colEnterToken = colEnterToken,
             restoreFocusToken = restoreFocusToken,
             lastOpenedColMovieId = lastOpenedColMovieId,
             contentFocusRequester = contentFocusRequester,
             colItemRestoreRequester = colItemRestoreRequester,
             onBack = { closeCollection() },
+            onToggleCinemaDesignMode = onToggleCinemaDesignMode,
             onPlayItem = onPlayItem,
             onSelectMovie = { movie ->
-                lastOpenedColMovieId = movie.id
-                onOpenDetail(movie)
+                if (cinemaDesignMode) {
+                    assignItemTarget = movie
+                } else {
+                    lastOpenedColMovieId = movie.id
+                    onOpenDetail(movie)
+                }
             },
             onLongClickMovie = { movie -> quickActionItem = movie }
         )
@@ -362,6 +475,16 @@ fun HomeLibraryScreen(
                 searchExpanded = searchExpanded,
                 searchQuery = searchQuery,
                 scanRunning = scanState.running,
+                cinemaDesignMode = cinemaDesignMode,
+                onToggleCinemaDesignMode = {
+                    if (searchExpanded) {
+                        searchQuery = ""
+                        searchExpanded = false
+                        keyboardController?.hide()
+                        hideSoftKeyboard(view, clearViewFocus = false)
+                    }
+                    onToggleCinemaDesignMode()
+                },
                 onSearchQueryChange = { searchQuery = it },
                 onExpandSearch = { searchExpanded = true },
                 onCloseSearch = {
@@ -389,9 +512,29 @@ fun HomeLibraryScreen(
                 onLoginClick = onLoginClick
             )
 
+            if (cinemaDesignMode) {
+                StickyFolderDropDock(
+                    hPad = hPad,
+                    adaptive = adaptive,
+                    folders = customFolders,
+                    folderCoverById = folderCoverById,
+                    liveLibraryIds = liveLibraryIds,
+                    store = store,
+                    isDragging = dragItem != null,
+                    hoverFolderId = hoverFolderId,
+                    hoverNewFolder = hoverDockNewFolder,
+                    onNewFolderBounds = { newFolderDockBounds = it },
+                    onFolderBounds = { id, rect -> dockFolderBounds[id] = rect },
+                    onFolderDispose = { id -> dockFolderBounds.remove(id) },
+                    onNewFolderClick = { showNewFolderDialog = true },
+                    onOpenFolder = { folder -> onOpenCustomFolder(folder) }
+                )
+            }
+
             // Unified Smooth Scrolling Cinema Feed & Adaptive Poster Grid
             LazyVerticalGrid(
                 state = homeGridState,
+                userScrollEnabled = dragItem == null,
                 columns = GridCells.Fixed(adaptive.posterColumns),
                 contentPadding = PaddingValues(
                     start = hPad,
@@ -409,13 +552,14 @@ fun HomeLibraryScreen(
                     }
                 }
 
-                val showHeroBanner = searchQuery.isBlank() && heroItems.isNotEmpty() && activeFilter == LibraryFilter.ALL
+                val showHeroBanner = searchQuery.isBlank() && heroItems.isNotEmpty() && activeFilter == LibraryFilter.ALL && !cinemaDesignMode
                 val filterRowFocusRequester = if (!showHeroBanner && contentFocusRequester != null) {
                     contentFocusRequester
                 } else {
                     fallbackFilterRequester
                 }
-                if (library.isEmpty()) {
+                val visibleFolders = customFolders
+                if (library.isEmpty() && visibleFolders.isEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         EmptyLibraryPrompt(
                             loggedIn = loggedIn,
@@ -427,7 +571,7 @@ fun HomeLibraryScreen(
                         )
                     }
                 } else {
-                    // Featured Hero Carousel (hidden while typing search query)
+                    // Featured Hero Carousel (collapsed in design mode so posters/folders are immediately reachable)
                     if (showHeroBanner) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             HeroCarousel(
@@ -448,7 +592,7 @@ fun HomeLibraryScreen(
                     }
 
                     // Continue Watching Horizontal Shelf
-                    if (searchQuery.isBlank() && continueItems.isNotEmpty()) {
+                    if (searchQuery.isBlank() && continueItems.isNotEmpty() && !cinemaDesignMode) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             Column {
                                 Text(
@@ -483,6 +627,7 @@ fun HomeLibraryScreen(
                     // Filter Chips & Sort Controls Row
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         HomeFilterSortBar(
+                            adaptive = adaptive,
                             activeFilter = activeFilter,
                             activeSort = activeSort,
                             groupCollections = groupCollections,
@@ -503,7 +648,31 @@ fun HomeLibraryScreen(
                         )
                     }
 
-                    if (displayEntries.isEmpty()) {
+                    if (visibleFolders.isNotEmpty()) {
+                        items(visibleFolders, key = { "cf_${it.id}" }) { folder ->
+                            DisposableEffect(folder.id) {
+                                onDispose { folderBounds.remove(folder.id) }
+                            }
+                            val hovered = hoverFolderId == folder.id && dragItem != null
+                            CustomFolderCard(
+                                folder = folder,
+                                coverItem = folderCoverById[folder.id],
+                                store = store,
+                                adaptive = adaptive,
+                                designMode = cinemaDesignMode,
+                                dropHovered = hovered,
+                                validCount = folder.itemIds.count { it in liveLibraryIds },
+                                onOpen = { onOpenCustomFolder(folder) },
+                                onRename = { renameFolderTarget = folder },
+                                onDelete = { deleteFolderTarget = folder },
+                                modifier = Modifier.onGloballyPositioned { coords ->
+                                    folderBounds[folder.id] = coords.boundsInRoot()
+                                }
+                            )
+                        }
+                    }
+
+                    if (displayEntries.isEmpty() && visibleFolders.isEmpty()) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             Box(
                                 contentAlignment = Alignment.Center,
@@ -519,6 +688,10 @@ fun HomeLibraryScreen(
                             val col = entry.collection
                             val it = entry.item
                             if (col != null) {
+                                DisposableEffect(col.id) {
+                                    onDispose { collectionBounds.remove(col.id) }
+                                }
+                                val colHovered = hoverCollectionId == col.id && dragItem != null
                                 CollectionPosterCard(
                                     collection = col,
                                     store = store,
@@ -528,28 +701,160 @@ fun HomeLibraryScreen(
                                         activeCollectionId = col.id
                                         colEnterToken++
                                     },
-                                    modifier = Modifier.optionalFocusRequester(
-                                        if (entry.key == lastOpenedEntryKey) homeRestoreRequester else null
-                                    )
+                                    modifier = Modifier
+                                        .onGloballyPositioned { coords ->
+                                            collectionBounds[col.id] = coords.boundsInRoot()
+                                        }
+                                        .let { m ->
+                                            if (colHovered) {
+                                                m.border(2.5.dp, ObsidianColors.AmberBright, RoundedCornerShape(14.dp))
+                                            } else m
+                                        }
+                                        .optionalFocusRequester(
+                                            if (entry.key == lastOpenedEntryKey) homeRestoreRequester else null
+                                        )
                                 )
                             } else if (it != null) {
+                                val itemRef by rememberUpdatedState(it)
+                                var cardRootPos by remember(it.id) { mutableStateOf(Offset.Zero) }
+                                val latestCardPos by rememberUpdatedState(cardRootPos)
+                                val dragModifier = if (cinemaDesignMode && !adaptive.isTv) {
+                                    Modifier
+                                        .onGloballyPositioned { cardRootPos = it.positionInRoot() }
+                                        .pointerInput(it.id) {
+                                            awaitEachGesture {
+                                                val down = awaitFirstDown(requireUnconsumed = false)
+                                                val slop = viewConfiguration.touchSlop
+                                                val pressStartMs = SystemClock.uptimeMillis()
+                                                var cancelledByMove = false
+                                                var releasedEarly = false
+                                                var lastPos = down.position
+                                                var dragStarted = false
+                                                val longPressTimeoutMs = 220L
+
+                                                while (true) {
+                                                    val remainMs = (longPressTimeoutMs - (SystemClock.uptimeMillis() - pressStartMs)).coerceAtLeast(1L)
+                                                    val ev = withTimeoutOrNull(remainMs) {
+                                                        awaitPointerEvent(PointerEventPass.Main)
+                                                    }
+                                                    if (ev == null) {
+                                                        dragStarted = true
+                                                        break
+                                                    }
+                                                    val ch = ev.changes.firstOrNull { c -> c.id == down.id }
+                                                    if (ch == null || !ch.pressed) {
+                                                        releasedEarly = true
+                                                        break
+                                                    }
+                                                    lastPos = ch.position
+                                                    if ((ch.position - down.position).getDistance() > slop) {
+                                                        cancelledByMove = true
+                                                        break
+                                                    }
+                                                }
+
+                                                if (releasedEarly && !cancelledByMove) {
+                                                    assignItemTarget = itemRef
+                                                    return@awaitEachGesture
+                                                }
+                                                if (!dragStarted) return@awaitEachGesture
+
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                try {
+                                                    dragItem = itemRef
+                                                    var curRoot = latestCardPos + lastPos
+                                                    dragOffset = curRoot
+
+                                                    fun updateHit(pt: Offset) {
+                                                        hoverDockNewFolder = newFolderDockBounds != Rect.Zero && newFolderDockBounds.contains(pt)
+                                                        hoverFolderId = if (hoverDockNewFolder) null else {
+                                                            dockFolderBounds.entries.firstOrNull { (_, r) -> r.contains(pt) }?.key
+                                                                ?: folderBounds.entries.firstOrNull { (_, r) -> r.contains(pt) }?.key
+                                                        }
+                                                        hoverCollectionId = if (!hoverDockNewFolder && hoverFolderId == null) {
+                                                            collectionBounds.entries.firstOrNull { (_, r) -> r.contains(pt) }?.key
+                                                        } else null
+                                                    }
+                                                    updateHit(curRoot)
+
+                                                    while (true) {
+                                                        val ev = awaitPointerEvent(PointerEventPass.Main)
+                                                        val ch = ev.changes.firstOrNull { c -> c.id == down.id } ?: ev.changes.firstOrNull()
+                                                        if (ch == null || !ch.pressed) break
+                                                        ch.consume()
+                                                        curRoot = latestCardPos + ch.position
+                                                        dragOffset = curRoot
+                                                        updateHit(curRoot)
+                                                    }
+
+                                                    val dragged = dragItem
+                                                    val targetFId = hoverFolderId
+                                                    val targetColId = hoverCollectionId
+                                                    val dropOnNew = hoverDockNewFolder
+                                                    dragItem = null
+                                                    dragOffset = Offset.Zero
+                                                    hoverFolderId = null
+                                                    hoverCollectionId = null
+                                                    hoverDockNewFolder = false
+
+                                                    if (dragged != null) {
+                                                        when {
+                                                            dropOnNew -> pendingCreateFolderForItem = dragged
+                                                            targetFId != null -> {
+                                                                val fName = currentFoldersState.firstOrNull { f -> f.id == targetFId }?.name ?: "文件夹"
+                                                                store.moveItemToCustomFolder(dragged.id, targetFId)
+                                                                onStatusMessage("已放入「$fName」")
+                                                            }
+                                                            targetColId != null -> {
+                                                                val hitCol = currentCollectionsState.firstOrNull { c -> c.id == targetColId }
+                                                                if (hitCol != null) {
+                                                                    store.adoptCollectionAsCustomFolder(
+                                                                        hitCol.title,
+                                                                        hitCol.items.map { m -> m.id } + dragged.id
+                                                                    )
+                                                                    onStatusMessage("已将「${hitCol.title}」建为自定义文件夹并放入《${dragged.title}》")
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                } finally {
+                                                    if (dragItem?.id == itemRef.id) {
+                                                        dragItem = null
+                                                        dragOffset = Offset.Zero
+                                                        hoverFolderId = null
+                                                        hoverCollectionId = null
+                                                        hoverDockNewFolder = false
+                                                    }
+                                                }
+                                            }
+                                        }
+                                } else {
+                                    Modifier
+                                }
                                 PosterCard(
                                     item = it,
                                     store = store,
                                     progress = progressMap[it.id],
+                                    clickEnabled = !(cinemaDesignMode && !adaptive.isTv),
+                                    designModeHint = cinemaDesignMode,
                                     onClick = {
                                         if (searchExpanded) {
                                             if (!adaptive.isTv) focusManager.clearFocus()
                                             keyboardController?.hide()
                                             hideSoftKeyboard(view, clearViewFocus = false)
                                         }
-                                        lastOpenedEntryKey = entry.key
-                                        onOpenDetail(it)
+                                        if (cinemaDesignMode) {
+                                            assignItemTarget = it
+                                        } else {
+                                            lastOpenedEntryKey = entry.key
+                                            onOpenDetail(it)
+                                        }
                                     },
-                                    onLongClick = { quickActionItem = it },
-                                    modifier = Modifier.optionalFocusRequester(
-                                        if (entry.key == lastOpenedEntryKey) homeRestoreRequester else null
-                                    )
+                                    onLongClick = if (cinemaDesignMode) null else { { quickActionItem = it } },
+                                    modifier = dragModifier
+                                        .optionalFocusRequester(
+                                            if (entry.key == lastOpenedEntryKey) homeRestoreRequester else null
+                                        )
                                 )
                             }
                         }
@@ -557,6 +862,18 @@ fun HomeLibraryScreen(
                 }
             }
         }
+    }
+
+    if (dragItem != null) {
+        DragGhostOverlay(
+            item = dragItem!!,
+            store = store,
+            dragOffset = dragOffset,
+            containerRootPos = containerRootPos,
+            density = density,
+            modifier = Modifier.zIndex(50f)
+        )
+    }
     }
 
     quickActionItem?.let { qItem ->
@@ -574,8 +891,115 @@ fun HomeLibraryScreen(
             onDismiss = { quickActionItem = null },
             onDetail = { openFromQuickActions(onOpenDetail) },
             onPlay = { quickActionItem = null; onPlayItem(qItem, progressMap[qItem.id]?.fid ?: qItem.defaultFid) },
+            onAssignFolder = { quickActionItem = null; assignItemTarget = qItem },
             onEdit = { openFromQuickActions(onEditItem) },
             onDelete = { quickActionItem = null; pendingDeleteItem = qItem }
+        )
+    }
+
+    if (showNewFolderDialog) {
+        CustomFolderNameDialog(
+            title = "新建自定义文件夹",
+            initialName = "",
+            confirmLabel = "创建",
+            onDismiss = { showNewFolderDialog = false },
+            onConfirm = { name ->
+                val folder = store.createCustomFolder(name)
+                showNewFolderDialog = false
+                onStatusMessage("已创建文件夹「${folder.name}」，长按拖动或轻点影片即可放入")
+            }
+        )
+    }
+
+    pendingCreateFolderForItem?.let { dropItem ->
+        CustomFolderNameDialog(
+            title = "新建文件夹并放入",
+            initialName = dropItem.title.take(12),
+            confirmLabel = "创建并放入",
+            onDismiss = { pendingCreateFolderForItem = null },
+            onConfirm = { name ->
+                val created = store.createCustomFolder(name)
+                store.moveItemToCustomFolder(dropItem.id, created.id)
+                pendingCreateFolderForItem = null
+                onStatusMessage("已放入新文件夹「${created.name}」")
+            }
+        )
+    }
+
+    renameFolderTarget?.let { folder ->
+        CustomFolderNameDialog(
+            title = "重命名文件夹",
+            initialName = folder.name,
+            confirmLabel = "保存",
+            onDismiss = { renameFolderTarget = null },
+            onConfirm = { name ->
+                store.renameCustomFolder(folder.id, name)
+                renameFolderTarget = null
+            }
+        )
+    }
+
+    deleteFolderTarget?.let { folder ->
+        AlertDialog(
+            onDismissRequest = { deleteFolderTarget = null },
+            containerColor = ObsidianColors.Surface,
+            title = { Text("删除文件夹？", color = ObsidianColors.TextPrimary) },
+            text = {
+                Text(
+                    "仅删除自定义文件夹「${folder.name}」，其中的 ${folder.itemIds.count { it in liveLibraryIds }} 部影片会回到主海报墙，不会删除网盘文件。",
+                    color = ObsidianColors.TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        store.deleteCustomFolder(folder.id)
+                        folderBounds.remove(folder.id)
+                        dockFolderBounds.remove(folder.id)
+                        deleteFolderTarget = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Error, contentColor = Color.White),
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) { Text("确认删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteFolderTarget = null }, modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))) {
+                    Text("取消", color = ObsidianColors.TextSecondary)
+                }
+            }
+        )
+    }
+
+    assignItemTarget?.let { target ->
+        FolderAssignPickerDialog(
+            item = target,
+            folders = customFolders,
+            collections = allCollections,
+            libraryIds = liveLibraryIds,
+            currentFolderId = customFolders.firstOrNull { it.itemIds.contains(target.id) }?.id,
+            onDismiss = { assignItemTarget = null },
+            onMoveTo = { folderId ->
+                val fName = customFolders.firstOrNull { it.id == folderId }?.name ?: "文件夹"
+                store.moveItemToCustomFolder(target.id, folderId)
+                assignItemTarget = null
+                onStatusMessage("已放入「$fName」")
+            },
+            onAdoptCollection = { col ->
+                store.adoptCollectionAsCustomFolder(col.title, col.items.map { it.id } + target.id)
+                assignItemTarget = null
+                onStatusMessage("已将「${col.title}」建为自定义文件夹并放入《${target.title}》")
+            },
+            onRemoveFrom = { folderId ->
+                store.removeItemFromCustomFolder(target.id, folderId)
+                assignItemTarget = null
+                onStatusMessage("已移出文件夹")
+            },
+            onCreateAndMove = { name ->
+                val created = store.createCustomFolder(name)
+                store.moveItemToCustomFolder(target.id, created.id)
+                assignItemTarget = null
+                onStatusMessage("已放入新文件夹「${created.name}」")
+            }
         )
     }
 
@@ -595,12 +1019,14 @@ private fun HomeCollectionDrillDown(
     store: AppStore,
     adaptive: AdaptiveLayout,
     isVisible: Boolean,
+    cinemaDesignMode: Boolean = false,
     colEnterToken: Int,
     restoreFocusToken: Int,
     lastOpenedColMovieId: String?,
     contentFocusRequester: FocusRequester?,
     colItemRestoreRequester: FocusRequester,
     onBack: () -> Unit,
+    onToggleCinemaDesignMode: () -> Unit = {},
     onPlayItem: (MediaItem, String?) -> Unit,
     onSelectMovie: (MediaItem) -> Unit,
     onLongClickMovie: (MediaItem) -> Unit
@@ -643,22 +1069,38 @@ private fun HomeCollectionDrillDown(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "电影系列合集 · ${openedCol.yearSpan}",
+                    text = if (cinemaDesignMode) "点击影片即可放入自定义文件夹" else "电影系列合集 · ${openedCol.yearSpan}",
                     color = ObsidianColors.AmberBright,
-                    style = MaterialTheme.typography.labelMedium
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            openedCol.items.firstOrNull()?.let { firstMovie ->
-                Button(
-                    onClick = { onPlayItem(firstMovie, firstMovie.defaultFid) },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ObsidianColors.Amber,
-                        contentColor = ObsidianColors.OnAmber
-                    ),
+            Spacer(Modifier.width(8.dp))
+            if (cinemaDesignMode) {
+                OutlinedButton(
+                    onClick = onToggleCinemaDesignMode,
                     shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ObsidianColors.Amber),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
                 ) {
-                    Text("播第 1 部", fontWeight = FontWeight.Bold)
+                    Text("完成设计", color = ObsidianColors.AmberBright, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                }
+            } else {
+                openedCol.items.firstOrNull()?.let { firstMovie ->
+                    Button(
+                        onClick = { onPlayItem(firstMovie, progressMap[firstMovie.id]?.fid?.ifBlank { null } ?: firstMovie.defaultFid) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ObsidianColors.Amber,
+                            contentColor = ObsidianColors.OnAmber
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) {
+                        Text("播第 1 部", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
                 }
             }
         }
@@ -671,7 +1113,7 @@ private fun HomeCollectionDrillDown(
                 top = 8.dp,
                 bottom = if (adaptive.isTv) 88.dp else 24.dp
             ),
-            horizontalArrangement = Arrangement.spacedBy(if (adaptive.isTv) 18.dp else 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (adaptive.isTv) 18.dp else 11.dp),
             verticalArrangement = Arrangement.spacedBy(if (adaptive.isTv) 22.dp else 16.dp),
             modifier = Modifier.fillMaxSize()
         ) {
@@ -680,8 +1122,9 @@ private fun HomeCollectionDrillDown(
                     item = movie,
                     store = store,
                     progress = progressMap[movie.id],
+                    designModeHint = cinemaDesignMode,
                     onClick = { onSelectMovie(movie) },
-                    onLongClick = { onLongClickMovie(movie) },
+                    onLongClick = if (cinemaDesignMode) null else { { onLongClickMovie(movie) } },
                     modifier = Modifier.optionalFocusRequester(
                         if (movie.id == colTargetMovieId) colItemRestoreRequester else null
                     )
@@ -701,6 +1144,8 @@ private fun HomeLibraryTopBar(
     searchExpanded: Boolean,
     searchQuery: String,
     scanRunning: Boolean,
+    cinemaDesignMode: Boolean = false,
+    onToggleCinemaDesignMode: () -> Unit = {},
     onSearchQueryChange: (String) -> Unit,
     onExpandSearch: () -> Unit,
     onCloseSearch: () -> Unit,
@@ -731,7 +1176,9 @@ private fun HomeLibraryTopBar(
                     text = "QuarkBox",
                     color = ObsidianColors.Amber,
                     style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.ExtraBold
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 val subtitle = when {
                     !loggedIn -> "未连接夸克网盘"
@@ -834,6 +1281,44 @@ private fun HomeLibraryTopBar(
         }
 
         if (loggedIn) {
+            OutlinedButton(
+                onClick = onToggleCinemaDesignMode,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (cinemaDesignMode) ObsidianColors.Amber else ObsidianColors.Border
+                ),
+                contentPadding = PaddingValues(
+                    horizontal = if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 10.dp else 12.dp,
+                    vertical = 8.dp
+                ),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = if (cinemaDesignMode) ObsidianColors.AmberDim else Color.Transparent,
+                    contentColor = if (cinemaDesignMode) ObsidianColors.AmberBright else ObsidianColors.TextPrimary
+                ),
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+            ) {
+                Icon(
+                    imageVector = if (cinemaDesignMode) Icons.Rounded.CheckCircle else Icons.Rounded.Edit,
+                    contentDescription = if (cinemaDesignMode) "完成设计" else "自设计私人影院",
+                    tint = if (cinemaDesignMode) ObsidianColors.AmberBright else ObsidianColors.Amber,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = when {
+                        cinemaDesignMode && adaptive.sizeClass == ScreenSizeClass.COMPACT -> "完成"
+                        cinemaDesignMode -> "完成设计"
+                        adaptive.sizeClass == ScreenSizeClass.COMPACT -> "设计影院"
+                        else -> "自设计私人影院"
+                    },
+                    color = if (cinemaDesignMode) ObsidianColors.AmberBright else ObsidianColors.TextPrimary,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
             IconButton(
                 onClick = onSyncClick,
                 modifier = Modifier.tvFocusHighlight(CircleShape)
@@ -863,6 +1348,7 @@ private fun HomeLibraryTopBar(
 
 @Composable
 private fun HomeFilterSortBar(
+    adaptive: AdaptiveLayout,
     activeFilter: LibraryFilter,
     activeSort: LibrarySort,
     groupCollections: Boolean,
@@ -874,13 +1360,13 @@ private fun HomeFilterSortBar(
     onShowSortMenuChange: (Boolean) -> Unit,
     onSelectSort: (LibrarySort) -> Unit
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth()
-    ) {
+    val isCompact = adaptive.sizeClass == ScreenSizeClass.COMPACT
+
+    @Composable
+    fun filterChipsLazyRow(rowModifier: Modifier) {
         LazyRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.weight(1f)
+            modifier = rowModifier
         ) {
             items(LibraryFilter.entries) { f ->
                 val selected = activeFilter == f
@@ -896,7 +1382,9 @@ private fun HomeFilterSortBar(
                     label = {
                         Text(
                             text = f.label,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     },
                     colors = FilterChipDefaults.filterChipColors(
@@ -914,15 +1402,20 @@ private fun HomeFilterSortBar(
                 )
             }
         }
+    }
 
+    @Composable
+    fun collectionChip(startPad: androidx.compose.ui.unit.Dp) {
         if (showCollectionsToggle) {
             FilterChip(
                 selected = groupCollections,
                 onClick = onToggleCollections,
                 label = {
                     Text(
-                        text = "合集",
-                        fontWeight = if (groupCollections) FontWeight.Bold else FontWeight.Medium
+                        text = if (isCompact) "系列合集" else "合集",
+                        fontWeight = if (groupCollections) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 },
                 colors = FilterChipDefaults.filterChipColors(
@@ -937,10 +1430,13 @@ private fun HomeFilterSortBar(
                     borderColor = ObsidianColors.Border,
                     selectedBorderColor = ObsidianColors.Amber.copy(alpha = 0.6f)
                 ),
-                modifier = Modifier.padding(start = 6.dp).tvFocusHighlight(RoundedCornerShape(8.dp))
+                modifier = Modifier.padding(start = startPad).tvFocusHighlight(RoundedCornerShape(8.dp))
             )
         }
+    }
 
+    @Composable
+    fun sortDropdownBox() {
         Box {
             TextButton(
                 onClick = { onShowSortMenuChange(true) },
@@ -948,7 +1444,7 @@ private fun HomeFilterSortBar(
             ) {
                 Icon(Icons.AutoMirrored.Rounded.Sort, null, tint = ObsidianColors.Amber, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
-                Text(activeSort.label, color = ObsidianColors.TextSecondary)
+                Text(activeSort.label, color = ObsidianColors.TextSecondary, maxLines = 1, softWrap = false)
             }
             DropdownMenu(
                 expanded = showSortMenu,
@@ -972,6 +1468,31 @@ private fun HomeFilterSortBar(
             }
         }
     }
+
+    if (isCompact) {
+        // Two-row compact layout eliminates clipping/occlusion of category FilterChips on narrow phones
+        Column(modifier = Modifier.fillMaxWidth()) {
+            filterChipsLazyRow(Modifier.fillMaxWidth())
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                collectionChip(startPad = 0.dp)
+                Spacer(Modifier.weight(1f))
+                sortDropdownBox()
+            }
+        }
+    } else {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            filterChipsLazyRow(Modifier.weight(1f))
+            collectionChip(startPad = 8.dp)
+            Spacer(Modifier.width(4.dp))
+            sortDropdownBox()
+        }
+    }
 }
 
 @Composable
@@ -980,6 +1501,7 @@ private fun HomeQuickActionDialog(
     onDismiss: () -> Unit,
     onDetail: () -> Unit,
     onPlay: () -> Unit,
+    onAssignFolder: () -> Unit = {},
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -999,6 +1521,15 @@ private fun HomeQuickActionDialog(
                     modifier = Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(10.dp))
                 ) {
                     Text("查看详情", color = ObsidianColors.TextPrimary)
+                }
+                OutlinedButton(
+                    onClick = onAssignFolder,
+                    border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) {
+                    Icon(Icons.Rounded.Folder, null, tint = ObsidianColors.Amber, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("放入文件夹", color = ObsidianColors.AmberBright)
                 }
                 OutlinedButton(
                     onClick = onEdit,
@@ -1087,7 +1618,10 @@ fun ContinueWatchingScreen(
         }
 
         if (entries.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier.fillMaxSize().padding(horizontal = hPad),
+                contentAlignment = Alignment.Center
+            ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(
                         Icons.Rounded.PlayCircle,
@@ -1098,7 +1632,12 @@ fun ContinueWatchingScreen(
                     Spacer(Modifier.height(12.dp))
                     Text("还没有观看记录", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(4.dp))
-                    Text("开始观看任意影片后，这里会自动记录续播进度", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "开始观看任意影片后，这里会自动记录续播进度",
+                        color = ObsidianColors.TextMuted,
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
                     Spacer(Modifier.height(16.dp))
                     OutlinedButton(
                         onClick = onBrowseLibrary,
@@ -1166,6 +1705,7 @@ private data class CloudDirNavState(
 fun CloudBrowserScreen(
     quarkClient: QuarkClient,
     netdisk115Client: Netdisk115Client,
+    baiduClient: BaiduClient = QuarkBoxApp.instance.baiduClient,
     config: AppConfig,
     quarkLoggedIn: Boolean,
     net115LoggedIn: Boolean,
@@ -1173,6 +1713,8 @@ fun CloudBrowserScreen(
     contentFocusRequester: FocusRequester? = null,
     isVisible: Boolean = true,
     sidebarFocusRequester: FocusRequester? = null,
+    requestedProvider: String? = null,
+    requestedProviderToken: Int = 0,
     onLoginClick: (String) -> Unit,
     onSaveRootsAndScan: (List<ScanRoot>) -> Unit,
     onAppendRootAndScan: (ScanRoot) -> Unit = {},
@@ -1180,32 +1722,52 @@ fun CloudBrowserScreen(
     onDirectPlayFile: (QuarkFileEntry) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var activeProvider by remember(quarkLoggedIn, net115LoggedIn) {
-        mutableStateOf(if (!quarkLoggedIn && net115LoggedIn) "115" else "quark")
-    }
-    val providerLoggedIn = if (activeProvider == "115") net115LoggedIn else quarkLoggedIn
-    val providerBreadcrumbs = remember(quarkLoggedIn, net115LoggedIn) {
-        mapOf(
-            "quark" to mutableStateListOf(ScanRoot("0", "夸克全部文件", "/", "quark")),
-            "115" to mutableStateListOf(ScanRoot("0", "115 全部文件", "/", "115"))
+    val baiduLoggedIn = config.cookiesBaidu.contains("BDUSS=")
+    var activeProvider by remember {
+        mutableStateOf(
+            when {
+                requestedProvider != null -> requestedProvider
+                quarkLoggedIn -> "quark"
+                net115LoggedIn -> "115"
+                baiduLoggedIn -> "baidu"
+                else -> "quark"
+            }
         )
     }
-    val providerDirMemory = remember(quarkLoggedIn, net115LoggedIn) {
+    LaunchedEffect(requestedProviderToken) {
+        if (requestedProviderToken > 0 && !requestedProvider.isNullOrBlank()) {
+            activeProvider = requestedProvider
+        }
+    }
+    val providerLoggedIn = when (activeProvider) {
+        "115" -> net115LoggedIn
+        "baidu" -> baiduLoggedIn
+        else -> quarkLoggedIn
+    }
+    val providerBreadcrumbs = remember {
+        mapOf(
+            "quark" to mutableStateListOf(ScanRoot("0", "夸克全部文件", "/", "quark")),
+            "115" to mutableStateListOf(ScanRoot("0", "115 全部文件", "/", "115")),
+            "baidu" to mutableStateListOf(ScanRoot("/", "百度全部文件", "/", "baidu"))
+        )
+    }
+    val providerDirMemory = remember {
         mutableMapOf<String, MutableMap<String, CloudDirNavState>>()
     }
     val breadcrumbs = providerBreadcrumbs.getValue(activeProvider)
     val currentDir = breadcrumbs.last()
     val dirMemory = providerDirMemory.getOrPut(activeProvider) { mutableMapOf() }
     val listState = rememberLazyListState()
-    val providerCaches = remember(quarkLoggedIn, net115LoggedIn) {
+    val providerCaches = remember {
         mutableMapOf<String, MutableMap<String, List<QuarkFileEntry>>>()
     }
-    var pendingRestore by remember(quarkLoggedIn, net115LoggedIn) { mutableStateOf<CloudDirNavState?>(null) }
+    var pendingRestore by remember { mutableStateOf<CloudDirNavState?>(null) }
     var focusedRowFid by remember(activeProvider, currentDir.fid) { mutableStateOf<String?>(null) }
-    var navFocusRequestToken by remember(quarkLoggedIn, net115LoggedIn) { mutableIntStateOf(0) }
-    var consumedNavToken by remember(quarkLoggedIn, net115LoggedIn) { mutableIntStateOf(-1) }
+    var navFocusRequestToken by remember { mutableIntStateOf(0) }
+    var consumedNavToken by remember { mutableIntStateOf(-1) }
     var loadSeq by remember { mutableIntStateOf(0) }
     var cloudPaneHasFocus by remember { mutableStateOf(false) }
+    var pendingRemoveRoot by remember { mutableStateOf<ScanRoot?>(null) }
     val targetRowFocusRequester = remember { FocusRequester() }
     val backUpFocusRequester = remember { FocusRequester() }
     val loadingHoldRequester = remember { FocusRequester() }
@@ -1275,10 +1837,10 @@ fun CloudBrowserScreen(
         loading = cached == null
         scope.launch {
             try {
-                val rawList = if (targetProvider == "115") {
-                    netdisk115Client.listDir(dir.fid)
-                } else {
-                    quarkClient.listDir(dir.fid)
+                val rawList = when (targetProvider) {
+                    "115" -> netdisk115Client.listDir(dir.fid)
+                    "baidu" -> baiduClient.listDir(if (dir.fid == "0") "/" else dir.fid)
+                    else -> quarkClient.listDir(dir.fid)
                 }
                 if (!isCurrent()) return@launch
                 val prefix = if (dir.path == "/") "" else dir.path.trimEnd('/')
@@ -1299,7 +1861,7 @@ fun CloudBrowserScreen(
         }
     }
 
-    LaunchedEffect(activeProvider, quarkLoggedIn, net115LoggedIn, currentDir.fid) {
+    LaunchedEffect(activeProvider, quarkLoggedIn, net115LoggedIn, baiduLoggedIn, currentDir.fid) {
         loadFolder(currentDir)
     }
 
@@ -1358,99 +1920,169 @@ fun CloudBrowserScreen(
                 savePosition(focusedRowFid ?: pendingRestore?.focusedFid)
             }
         }
-        // Header + Action button
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = hPad, vertical = 14.dp)
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (activeProvider == "115") "115 网盘目录" else "夸克网盘目录",
-                    color = ObsidianColors.TextPrimary,
-                    style = MaterialTheme.typography.headlineMedium
-                )
-                Text(
-                    text = if (selectedRoots.isEmpty()) "勾选影视文件夹加入片库，或直接点击视频播放"
-                    else "已选 ${selectedRoots.size} 个同步目录：${selectedRoots.values.joinToString("、") { (if (it.provider == "115") "[115]" else "[夸克]") + it.name }}",
-                    color = ObsidianColors.TextSecondary,
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            if (providerLoggedIn) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = { onAppendRootAndScan(currentDir) },
-                        border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.65f)),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
-                    ) {
-                        Icon(Icons.Rounded.Add, null, tint = ObsidianColors.AmberBright, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("追加此目录", color = ObsidianColors.AmberBright, fontWeight = FontWeight.SemiBold)
-                    }
-                    Button(
-                        onClick = {
-                            val list = if (selectedRoots.isEmpty()) listOf(currentDir) else selectedRoots.values.toList()
-                            onSaveRootsAndScan(list)
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = ObsidianColors.Amber,
-                            contentColor = ObsidianColors.OnAmber
-                        ),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
-                    ) {
-                        Icon(Icons.Rounded.Sync, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            if (selectedRoots.isEmpty()) "扫描本目录" else "同步所选 (${selectedRoots.size})",
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+        val isCompact = adaptive.sizeClass == ScreenSizeClass.COMPACT
+        @Composable
+        fun cloudActionButtons(modifier: Modifier = Modifier) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = modifier
+            ) {
+                IconButton(
+                    onClick = { loadFolder(currentDir, forceRefresh = true) },
+                    modifier = Modifier.size(38.dp).tvFocusHighlight(CircleShape)
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "刷新目录", tint = ObsidianColors.TextSecondary)
+                }
+                OutlinedButton(
+                    onClick = { onAppendRootAndScan(currentDir) },
+                    border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.65f)),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) {
+                    Icon(Icons.Rounded.Add, null, tint = ObsidianColors.AmberBright, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("追加此目录", color = ObsidianColors.AmberBright, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                }
+                Button(
+                    onClick = {
+                        val list = if (selectedRoots.isEmpty()) listOf(currentDir) else selectedRoots.values.toList()
+                        onSaveRootsAndScan(list)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ObsidianColors.Amber,
+                        contentColor = ObsidianColors.OnAmber
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) {
+                    Icon(Icons.Rounded.Sync, null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        if (selectedRoots.isEmpty()) "扫描本目录" else "同步所选 (${selectedRoots.size})",
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         }
 
-        // Cloud Provider Switcher Bar
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        // Header + Action button
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = hPad)
+                .padding(horizontal = hPad, vertical = 12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = when (activeProvider) {
+                            "115" -> "115 网盘目录"
+                            "baidu" -> "百度网盘目录"
+                            else -> "夸克网盘目录"
+                        },
+                        color = ObsidianColors.TextPrimary,
+                        style = MaterialTheme.typography.headlineMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (selectedRoots.isEmpty()) "勾选影视文件夹加入片库，或直接点击视频播放"
+                        else "已选 ${selectedRoots.size} 个同步目录：${selectedRoots.values.joinToString("、") { providerBadge(it.provider) + it.name }}",
+                        color = ObsidianColors.TextSecondary,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (providerLoggedIn && !isCompact) {
+                    Spacer(Modifier.width(12.dp))
+                    cloudActionButtons()
+                }
+            }
+            if (providerLoggedIn && isCompact) {
+                Spacer(Modifier.height(8.dp))
+                cloudActionButtons(Modifier.fillMaxWidth())
+            }
+        }
+
+        // Cloud Provider Switcher Bar (LazyRow prevents clipping on 360dp phones)
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(horizontal = hPad),
+            modifier = Modifier
+                .fillMaxWidth()
                 .padding(bottom = 8.dp)
         ) {
-            FilterChip(
-                selected = activeProvider == "quark",
-                onClick = { switchProvider("quark") },
-                label = { Text(if (quarkLoggedIn) "夸克网盘 · 已连" else "夸克网盘") },
-                modifier = Modifier
-                    .let { m -> if (providerLoggedIn && entries.isEmpty()) m.optionalFocusRequester(contentFocusRequester) else m }
-                    .let { m -> if (sidebarFocusRequester != null) m.focusProperties { left = sidebarFocusRequester } else m }
-                    .tvFocusHighlight(RoundedCornerShape(8.dp)),
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = ObsidianColors.AmberDim,
-                    selectedLabelColor = ObsidianColors.AmberBright,
-                    containerColor = ObsidianColors.Card,
-                    labelColor = ObsidianColors.TextSecondary
+            item {
+                FilterChip(
+                    selected = activeProvider == "quark",
+                    onClick = { switchProvider("quark") },
+                    label = {
+                        Text(
+                            text = if (quarkLoggedIn) (if (isCompact) "夸克 · 已连" else "夸克网盘 · 已连") else "夸克网盘",
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    },
+                    modifier = Modifier
+                        .let { m -> if (providerLoggedIn && entries.isEmpty()) m.optionalFocusRequester(contentFocusRequester) else m }
+                        .let { m -> if (sidebarFocusRequester != null) m.focusProperties { left = sidebarFocusRequester } else m }
+                        .tvFocusHighlight(RoundedCornerShape(8.dp)),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ObsidianColors.AmberDim,
+                        selectedLabelColor = ObsidianColors.AmberBright,
+                        containerColor = ObsidianColors.Card,
+                        labelColor = ObsidianColors.TextSecondary
+                    )
                 )
-            )
-            FilterChip(
-                selected = activeProvider == "115",
-                onClick = { switchProvider("115") },
-                label = { Text(if (net115LoggedIn) "115 网盘 · 已连" else "115 网盘") },
-                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = ObsidianColors.AmberDim,
-                    selectedLabelColor = ObsidianColors.AmberBright,
-                    containerColor = ObsidianColors.Card,
-                    labelColor = ObsidianColors.TextSecondary
+            }
+            item {
+                FilterChip(
+                    selected = activeProvider == "115",
+                    onClick = { switchProvider("115") },
+                    label = {
+                        Text(
+                            text = if (net115LoggedIn) (if (isCompact) "115 · 已连" else "115 网盘 · 已连") else "115 网盘",
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    },
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ObsidianColors.AmberDim,
+                        selectedLabelColor = ObsidianColors.AmberBright,
+                        containerColor = ObsidianColors.Card,
+                        labelColor = ObsidianColors.TextSecondary
+                    )
                 )
-            )
+            }
+            item {
+                FilterChip(
+                    selected = activeProvider == "baidu",
+                    onClick = { switchProvider("baidu") },
+                    label = {
+                        Text(
+                            text = if (baiduLoggedIn) (if (isCompact) "百度 · 已连" else "百度网盘 · 已连") else "百度网盘",
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    },
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ObsidianColors.AmberDim,
+                        selectedLabelColor = ObsidianColors.AmberBright,
+                        containerColor = ObsidianColors.Card,
+                        labelColor = ObsidianColors.TextSecondary
+                    )
+                )
+            }
         }
 
         // Saved scan root chips for quick inspection & removal
@@ -1463,10 +2095,10 @@ fun CloudBrowserScreen(
                 items(config.scanRoots, key = { "${it.provider}:${it.fid}" }) { sr ->
                     FilterChip(
                         selected = true,
-                        onClick = { onRemoveSavedRoot(sr) },
+                        onClick = { pendingRemoveRoot = sr },
                         modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)),
                         label = {
-                            Text("${if (sr.provider == "115") "[115]" else "[夸克]"} ${sr.name}")
+                            Text("${providerBadge(sr.provider)} ${sr.name}", maxLines = 1, softWrap = false)
                         },
                         trailingIcon = {
                             Icon(Icons.Rounded.Close, contentDescription = "移除目录", modifier = Modifier.size(15.dp))
@@ -1479,13 +2111,40 @@ fun CloudBrowserScreen(
                 }
             }
         }
+        pendingRemoveRoot?.let { rm ->
+            AlertDialog(
+                onDismissRequest = { pendingRemoveRoot = null },
+                containerColor = ObsidianColors.Surface,
+                title = { Text("移除同步目录？", color = ObsidianColors.TextPrimary) },
+                text = { Text("确定要从同步目录列表移除「${providerBadge(rm.provider)} ${rm.name}」吗？", color = ObsidianColors.TextSecondary) },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            pendingRemoveRoot = null
+                            onRemoveSavedRoot(rm)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Error, contentColor = Color.White),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) { Text("移除") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingRemoveRoot = null }, modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))) {
+                        Text("取消", color = ObsidianColors.TextSecondary)
+                    }
+                }
+            )
+        }
 
         if (!providerLoggedIn) {
             Box(modifier = Modifier.fillMaxSize().padding(hPad), contentAlignment = Alignment.Center) {
                 EmptyLibraryPrompt(
                     loggedIn = false,
                     primaryFocusRequester = contentFocusRequester,
-                    providerLabel = if (activeProvider == "115") "115 网盘" else "夸克网盘",
+                    providerLabel = when (activeProvider) {
+                        "115" -> "115 网盘"
+                        "baidu" -> "百度网盘"
+                        else -> "夸克网盘"
+                    },
                     onLoginClick = { onLoginClick(activeProvider) },
                     onChooseFolders = {},
                     onScanAll = {}
@@ -1533,6 +2192,7 @@ fun CloudBrowserScreen(
                         style = MaterialTheme.typography.labelLarge,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
+                            .tvFocusHighlight(RoundedCornerShape(6.dp))
                             .clickable(enabled = !isLast) {
                                 navigateBackToIndex(index)
                             }
@@ -1648,6 +2308,7 @@ private fun CloudBrowserEntryRow(
         modifier = Modifier.fillMaxWidth()
     ) {
         Surface(
+            enabled = entry.isDir || isVideo,
             onClick = {
                 when {
                     entry.isDir -> onEnterDir()
@@ -1677,7 +2338,7 @@ private fun CloudBrowserEntryRow(
                         entry.isDir -> Icons.Rounded.Folder
                         isVideo -> Icons.Rounded.Movie
                         isSub -> Icons.Rounded.Subtitles
-                        else -> Icons.Rounded.Folder
+                        else -> Icons.Rounded.Description
                     },
                     contentDescription = null,
                     tint = when {
@@ -1734,6 +2395,1220 @@ private fun CloudBrowserEntryRow(
 
 /* ==================== Adaptive Settings Screen ==================== */
 
+/* ==================== 「自设计私人影院」 Design Mode Components ==================== */
+
+@Composable
+private fun StickyFolderDropDock(
+    hPad: androidx.compose.ui.unit.Dp,
+    adaptive: AdaptiveLayout,
+    folders: List<CustomFolder>,
+    folderCoverById: Map<String, MediaItem?>,
+    liveLibraryIds: Set<String>,
+    store: AppStore,
+    isDragging: Boolean,
+    hoverFolderId: String?,
+    hoverNewFolder: Boolean,
+    onNewFolderBounds: (Rect) -> Unit,
+    onFolderBounds: (String, Rect) -> Unit,
+    onFolderDispose: (String) -> Unit,
+    onNewFolderClick: () -> Unit,
+    onOpenFolder: (CustomFolder) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0x22F59E0B),
+        border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.72f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = hPad)
+            .padding(bottom = 10.dp)
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = ObsidianColors.AmberBright,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = when {
+                        isDragging -> "拖动到下方任意文件夹松手放入（或放到新建槽）"
+                        adaptive.isTv -> "按确认键点选影片归类"
+                        else -> "长按影片拖入以下文件夹，或轻点影片归类"
+                    },
+                    color = ObsidianColors.AmberBright,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                item(key = "dock_new_folder") {
+                    Surface(
+                        onClick = onNewFolderClick,
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (hoverNewFolder) ObsidianColors.Amber else ObsidianColors.AmberDim,
+                        border = BorderStroke(
+                            if (hoverNewFolder) 2.dp else 1.dp,
+                            if (hoverNewFolder) ObsidianColors.AmberBright else ObsidianColors.Amber.copy(alpha = 0.7f)
+                        ),
+                        modifier = Modifier
+                            .height(52.dp)
+                            .onGloballyPositioned { onNewFolderBounds(it.boundsInRoot()) }
+                            .tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                                tint = if (hoverNewFolder) ObsidianColors.OnAmber else ObsidianColors.AmberBright,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (hoverNewFolder) "松手新建并放入" else "新建文件夹",
+                                color = if (hoverNewFolder) ObsidianColors.OnAmber else ObsidianColors.AmberBright,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+                items(folders, key = { "dock_${it.id}" }) { folder ->
+                    DisposableEffect(folder.id) {
+                        onDispose { onFolderDispose(folder.id) }
+                    }
+                    val hovered = isDragging && hoverFolderId == folder.id
+                    val count = folder.itemIds.count { it in liveLibraryIds }
+                    val coverItem = folderCoverById[folder.id]
+                    val coverModel = coverItem?.let { store.resolveCoverModel(it) }
+                    Surface(
+                        onClick = { onOpenFolder(folder) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (hovered) Color(0x4DF59E0B) else ObsidianColors.Card,
+                        border = BorderStroke(
+                            if (hovered) 2.dp else 1.dp,
+                            if (hovered) ObsidianColors.AmberBright else ObsidianColors.Border
+                        ),
+                        modifier = Modifier
+                            .height(52.dp)
+                            .widthIn(min = 124.dp, max = 186.dp)
+                            .onGloballyPositioned { onFolderBounds(folder.id, it.boundsInRoot()) }
+                            .tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp, 40.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(ObsidianColors.SurfaceElevated),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (coverModel != null) {
+                                    AsyncImage(
+                                        model = coverModel,
+                                        contentDescription = folder.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Folder,
+                                        contentDescription = null,
+                                        tint = ObsidianColors.Amber,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f, fill = false)) {
+                                Text(
+                                    text = if (hovered) "松手放入" else folder.name,
+                                    color = if (hovered) ObsidianColors.AmberBright else ObsidianColors.TextPrimary,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${count} 部",
+                                    color = ObsidianColors.TextMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomFolderCard(
+    folder: CustomFolder,
+    coverItem: MediaItem?,
+    store: AppStore,
+    adaptive: AdaptiveLayout,
+    designMode: Boolean,
+    dropHovered: Boolean,
+    validCount: Int,
+    onOpen: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val borderColor = when {
+        focused -> TvFocusRingColor
+        dropHovered -> ObsidianColors.AmberBright
+        designMode -> ObsidianColors.Amber.copy(alpha = 0.8f)
+        else -> ObsidianColors.Border
+    }
+    val borderWidth = when {
+        focused -> 3.dp
+        dropHovered -> 3.dp
+        designMode -> 1.6.dp
+        else -> 1.dp
+    }
+    Column(modifier = modifier.zIndex(if (dropHovered) 5f else if (focused) 2f else 0f)) {
+        Surface(
+            onClick = onOpen,
+            interactionSource = interaction,
+            shape = RoundedCornerShape(12.dp),
+            color = if (dropHovered) Color(0x33F59E0B) else ObsidianColors.Card,
+            border = BorderStroke(borderWidth, borderColor),
+            modifier = Modifier
+                .fillMaxWidth()
+                .tvFocusHighlight(RoundedCornerShape(12.dp), focusedScale = 1.03f)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(2f / 3f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ObsidianColors.SurfaceElevated)
+            ) {
+                val coverModel = coverItem?.let { store.resolveCoverModel(it) }
+                if (coverModel != null) {
+                    AsyncImage(
+                        model = coverModel,
+                        contentDescription = folder.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Folder,
+                            contentDescription = null,
+                            tint = ObsidianColors.Amber.copy(alpha = 0.7f),
+                            modifier = Modifier.size(44.dp)
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xDD08090C))))
+                )
+                Box(
+                    modifier = Modifier
+                        .align(if (designMode) Alignment.BottomStart else Alignment.TopStart)
+                        .padding(5.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(ObsidianColors.Amber)
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "自定义·${validCount}部",
+                        color = ObsidianColors.OnAmber,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1
+                    )
+                }
+                if (designMode) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(5.dp)
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xD8090B10))
+                                .clickable(onClick = onRename)
+                                .tvFocusHighlight(CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DriveFileRenameOutline,
+                                contentDescription = "重命名文件夹",
+                                tint = ObsidianColors.AmberBright,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xD8090B10))
+                                .clickable(onClick = onDelete)
+                                .tvFocusHighlight(CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "删除文件夹",
+                                tint = ObsidianColors.Error,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                    }
+                }
+                if (dropHovered) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xE6F59E0B))
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "松手放入",
+                            color = ObsidianColors.OnAmber,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(7.dp))
+        Text(
+            text = folder.name,
+            color = if (dropHovered) ObsidianColors.AmberBright else ObsidianColors.TextPrimary,
+            style = MaterialTheme.typography.titleMedium.copy(fontSize = 13.5.sp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = "自定义文件夹 · ${validCount} 部",
+            color = ObsidianColors.TextMuted,
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun DragGhostOverlay(
+    item: MediaItem,
+    store: AppStore,
+    dragOffset: Offset,
+    containerRootPos: Offset,
+    density: androidx.compose.ui.unit.Density,
+    modifier: Modifier = Modifier
+) {
+    val sizeDp = 86.dp
+    val sizePx = with(density) { sizeDp.toPx() }
+    Box(
+        modifier = modifier.offset {
+            IntOffset(
+                x = (dragOffset.x - containerRootPos.x - sizePx / 2f).toInt(),
+                y = (dragOffset.y - containerRootPos.y - sizePx * 0.85f).toInt()
+            )
+        }
+    ) {
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = ObsidianColors.Card,
+            border = BorderStroke(2.dp, ObsidianColors.AmberBright),
+            modifier = Modifier
+                .size(sizeDp)
+                .graphicsLayer {
+                    alpha = 0.90f
+                    scaleX = 1.06f
+                    scaleY = 1.06f
+                }
+        ) {
+            val model = store.resolveCoverModel(item)
+            if (model != null) {
+                AsyncImage(
+                    model = model,
+                    contentDescription = item.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = item.title,
+                        color = ObsidianColors.AmberBright,
+                        fontSize = 10.sp,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(4.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomFolderNameDialog(
+    title: String,
+    initialName: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var name by remember { mutableStateOf(initialName) }
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(80L)
+        runCatching { focusRequester.requestFocus() }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ObsidianColors.Surface,
+        title = { Text(title, color = ObsidianColors.TextPrimary) },
+        text = {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                singleLine = true,
+                placeholder = { Text("例如：2024 年度片单 / 周末爆米花", color = ObsidianColors.TextMuted) },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = ObsidianColors.Amber,
+                    unfocusedBorderColor = ObsidianColors.Border,
+                    focusedTextColor = ObsidianColors.TextPrimary,
+                    unfocusedTextColor = ObsidianColors.TextPrimary
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester)
+                    .tvFieldKeyNav(LocalFocusManager.current)
+            )
+        },
+        confirmButton = {
+            Button(
+                enabled = name.isNotBlank(),
+                onClick = { onConfirm(name.trim()) },
+                colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Amber, contentColor = ObsidianColors.OnAmber),
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+            ) { Text(confirmLabel, fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))) {
+                Text("取消", color = ObsidianColors.TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun FolderAssignPickerDialog(
+    item: MediaItem,
+    folders: List<CustomFolder>,
+    collections: List<MovieCollection> = emptyList(),
+    libraryIds: Set<String>,
+    currentFolderId: String?,
+    onDismiss: () -> Unit,
+    onMoveTo: (String) -> Unit,
+    onAdoptCollection: (MovieCollection) -> Unit = {},
+    onRemoveFrom: (String) -> Unit,
+    onCreateAndMove: (String) -> Unit
+) {
+    var creatingNew by remember { mutableStateOf(false) }
+    val firstRequester = remember { FocusRequester() }
+    val newFolderFieldRequester = remember { FocusRequester() }
+    val adoptableCollections = remember(collections, item.id) {
+        collections.filter { col -> col.items.none { m -> m.id == item.id } }
+    }
+    LaunchedEffect(folders.size, creatingNew) {
+        if (!creatingNew) {
+            delay(70L)
+            runCatching { firstRequester.requestFocus() }
+        }
+    }
+    LaunchedEffect(creatingNew) {
+        if (creatingNew) {
+            delay(70L)
+            runCatching { newFolderFieldRequester.requestFocus() }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ObsidianColors.Surface,
+        title = {
+            Column {
+                Text("选择要放入的文件夹", color = ObsidianColors.TextPrimary)
+                Text(
+                    text = item.title,
+                    color = ObsidianColors.AmberBright,
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        text = {
+            if (creatingNew) {
+                var newName by remember { mutableStateOf("") }
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = newName,
+                        onValueChange = { newName = it },
+                        singleLine = true,
+                        placeholder = { Text("输入新文件夹名称", color = ObsidianColors.TextMuted) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ObsidianColors.Amber,
+                            unfocusedBorderColor = ObsidianColors.Border,
+                            focusedTextColor = ObsidianColors.TextPrimary,
+                            unfocusedTextColor = ObsidianColors.TextPrimary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(newFolderFieldRequester)
+                            .tvFieldKeyNav(LocalFocusManager.current)
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Button(
+                            enabled = newName.isNotBlank(),
+                            onClick = { onCreateAndMove(newName.trim()) },
+                            colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Amber, contentColor = ObsidianColors.OnAmber),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
+                        ) {
+                            Text("创建并放入", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = { creatingNew = false },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
+                        ) {
+                            Text("返回列表", color = ObsidianColors.TextPrimary, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            } else {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState())
+                ) {
+                    if (folders.isNotEmpty()) {
+                        Text("我的自定义文件夹", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelSmall)
+                        folders.forEachIndexed { idx, folder ->
+                            val isCurrent = folder.id == currentFolderId
+                            Button(
+                                onClick = { onMoveTo(folder.id) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (isCurrent) ObsidianColors.AmberDim else ObsidianColors.Card,
+                                    contentColor = if (isCurrent) ObsidianColors.AmberBright else ObsidianColors.TextPrimary
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .let { m -> if (idx == 0) m.focusRequester(firstRequester) else m }
+                                    .tvFocusHighlight(RoundedCornerShape(10.dp))
+                            ) {
+                                Icon(Icons.Rounded.Folder, null, tint = ObsidianColors.Amber, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = if (isCurrent) "${folder.name}（当前所在）" else folder.name,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("${folder.itemIds.count { it in libraryIds }} 部", color = ObsidianColors.TextMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "还没有自定义文件夹：可点击下方新建，或直接合并到现有系列合集",
+                            color = ObsidianColors.TextMuted,
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(bottom = 2.dp)
+                        )
+                    }
+
+                    if (adoptableCollections.isNotEmpty()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "现有系列合集（点击合并为自定义文件夹）",
+                            color = ObsidianColors.TextMuted,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                        adoptableCollections.forEachIndexed { cIdx, col ->
+                            OutlinedButton(
+                                onClick = { onAdoptCollection(col) },
+                                border = BorderStroke(1.dp, ObsidianColors.Border),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .let { m -> if (folders.isEmpty() && cIdx == 0) m.focusRequester(firstRequester) else m }
+                                    .tvFocusHighlight(RoundedCornerShape(10.dp))
+                            ) {
+                                Icon(Icons.Rounded.AutoAwesome, null, tint = ObsidianColors.Amber, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = col.title,
+                                    color = ObsidianColors.TextPrimary,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("${col.items.size} 部", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                            }
+                        }
+                    }
+
+                    if (currentFolderId != null) {
+                        OutlinedButton(
+                            onClick = { onRemoveFrom(currentFolderId) },
+                            border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(10.dp))
+                        ) {
+                            Icon(Icons.Rounded.Close, null, tint = ObsidianColors.Error, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("移出当前文件夹", color = ObsidianColors.Error, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (!creatingNew) {
+                OutlinedButton(
+                    onClick = { creatingNew = true },
+                    border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.65f)),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .let { m -> if (folders.isEmpty() && adoptableCollections.isEmpty()) m.focusRequester(firstRequester) else m }
+                        .tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) {
+                    Icon(Icons.Rounded.Add, null, tint = ObsidianColors.AmberBright, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("新建文件夹并放入", color = ObsidianColors.AmberBright, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))) {
+                Text("取消", color = ObsidianColors.TextMuted)
+            }
+        }
+    )
+}
+
+/* ==================== Custom Folder Detail (Layer 2) ==================== */
+
+@Composable
+fun CustomFolderDetailScreen(
+    folder: CustomFolder,
+    allFolders: List<CustomFolder> = emptyList(),
+    library: List<MediaItem>,
+    progressMap: Map<String, WatchProgress>,
+    store: AppStore,
+    adaptive: AdaptiveLayout,
+    isVisible: Boolean = true,
+    designMode: Boolean = false,
+    contentFocusRequester: FocusRequester? = null,
+    onToggleDesignMode: () -> Unit = {},
+    onBack: () -> Unit,
+    onPlayItem: (MediaItem, String?) -> Unit,
+    onOpenDetail: (MediaItem) -> Unit
+) {
+    val byId = remember(library) { library.associateBy { it.id } }
+    val liveLibraryIds = remember(library) { library.map { it.id }.toSet() }
+    val folderItems = remember(folder.itemIds, library) {
+        folder.itemIds.mapNotNull { byId[it] }
+    }
+    val coverItem = remember(folder.itemIds, library) { store.getFolderCoverItem(folder) }
+    val coverModel = coverItem?.let { store.resolveCoverModel(it) }
+    var renameTarget by remember { mutableStateOf<CustomFolder?>(null) }
+    var deleteConfirm by remember { mutableStateOf(false) }
+    var reassignItem by remember { mutableStateOf<MediaItem?>(null) }
+    val hPad = adaptive.horizontalPadding
+    val folderList = allFolders.ifEmpty { listOf(folder) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 156.dp else 190.dp)
+        ) {
+            if (coverModel != null) {
+                AsyncImage(
+                    model = coverModel,
+                    contentDescription = folder.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(ObsidianColors.SurfaceElevated),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, null, tint = ObsidianColors.Amber.copy(alpha = 0.6f), modifier = Modifier.size(56.dp))
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Brush.verticalGradient(listOf(Color(0x9908090C), Color(0xEC08090C))))
+            )
+            // Top controls row (Back on left; manage / rename / delete on right -> avoids crushing title)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .fillMaxWidth()
+                    .padding(horizontal = hPad, vertical = 10.dp)
+            ) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color(0x6608090C))
+                        .tvFocusHighlight(CircleShape)
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = ObsidianColors.TextPrimary)
+                }
+                Spacer(Modifier.weight(1f))
+                if (designMode) {
+                    OutlinedButton(
+                        onClick = { renameTarget = folder },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) {
+                        Icon(Icons.Rounded.DriveFileRenameOutline, null, tint = ObsidianColors.AmberBright, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("重命名", color = ObsidianColors.AmberBright, maxLines = 1, softWrap = false)
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    OutlinedButton(
+                        onClick = { deleteConfirm = true },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.6f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) {
+                        Icon(Icons.Rounded.DeleteOutline, null, tint = ObsidianColors.Error, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("删除", color = ObsidianColors.Error, maxLines = 1, softWrap = false)
+                    }
+                    Spacer(Modifier.width(6.dp))
+                }
+                OutlinedButton(
+                    onClick = onToggleDesignMode,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, if (designMode) ObsidianColors.Amber else ObsidianColors.Border),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (designMode) ObsidianColors.AmberDim else Color(0x88090B10)
+                    ),
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) {
+                    Text(
+                        if (designMode) "完成" else "管理",
+                        color = if (designMode) ObsidianColors.AmberBright else ObsidianColors.TextPrimary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+            // Bottom-left full-width folder title + count (never crushed!)
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .padding(horizontal = hPad, vertical = 12.dp)
+            ) {
+                Text(
+                    text = folder.name,
+                    color = ObsidianColors.TextPrimary,
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (designMode) "自定义文件夹 · ${folderItems.size} 部影片（点击影片可换组或移出）"
+                    else "自定义私人影院文件夹 · ${folderItems.size} 部影片",
+                    color = ObsidianColors.AmberBright,
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (folderItems.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxSize().padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.Rounded.FolderOpen, null, tint = ObsidianColors.TextMuted, modifier = Modifier.size(48.dp))
+                    Spacer(Modifier.height(12.dp))
+                    Text("这个自定义文件夹还是空的", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "返回片库开启「自设计私人影院」，长按拖动或点选影片即可放入",
+                        color = ObsidianColors.TextMuted,
+                        style = MaterialTheme.typography.labelMedium,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    Button(
+                        onClick = onBack,
+                        colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Amber, contentColor = ObsidianColors.OnAmber),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .optionalFocusRequester(contentFocusRequester)
+                            .tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) {
+                        Text("返回片库挑选影片", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(adaptive.posterColumns),
+                contentPadding = PaddingValues(
+                    start = hPad,
+                    end = hPad,
+                    top = 12.dp,
+                    bottom = if (adaptive.isTv) 88.dp else 28.dp
+                ),
+                horizontalArrangement = Arrangement.spacedBy(if (adaptive.sizeClass == ScreenSizeClass.COMPACT) 11.dp else 16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(folderItems, key = { it.id }) { item ->
+                    Column {
+                        PosterCard(
+                            item = item,
+                            store = store,
+                            progress = progressMap[item.id],
+                            designModeHint = designMode,
+                            onClick = {
+                                if (designMode) reassignItem = item else onOpenDetail(item)
+                            },
+                            onLongClick = if (designMode) null else {
+                                { onPlayItem(item, progressMap[item.id]?.fid ?: item.defaultFid) }
+                            },
+                            modifier = Modifier.optionalFocusRequester(
+                                if (folderItems.firstOrNull()?.id == item.id) contentFocusRequester else null
+                            )
+                        )
+                        if (designMode) {
+                            Spacer(Modifier.height(6.dp))
+                            OutlinedButton(
+                                onClick = { store.removeItemFromCustomFolder(item.id, folder.id) },
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.55f)),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                modifier = Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(8.dp))
+                            ) {
+                                Text("移出", color = ObsidianColors.Error, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    reassignItem?.let { target ->
+        FolderAssignPickerDialog(
+            item = target,
+            folders = folderList,
+            libraryIds = liveLibraryIds,
+            currentFolderId = folder.id,
+            onDismiss = { reassignItem = null },
+            onMoveTo = { targetId ->
+                store.moveItemToCustomFolder(target.id, targetId)
+                reassignItem = null
+            },
+            onRemoveFrom = { curId ->
+                store.removeItemFromCustomFolder(target.id, curId)
+                reassignItem = null
+            },
+            onCreateAndMove = { name ->
+                val created = store.createCustomFolder(name)
+                store.moveItemToCustomFolder(target.id, created.id)
+                reassignItem = null
+            }
+        )
+    }
+
+    renameTarget?.let { target ->
+        CustomFolderNameDialog(
+            title = "重命名文件夹",
+            initialName = target.name,
+            confirmLabel = "保存",
+            onDismiss = { renameTarget = null },
+            onConfirm = { newName ->
+                store.renameCustomFolder(target.id, newName)
+                renameTarget = null
+            }
+        )
+    }
+    if (deleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { deleteConfirm = false },
+            containerColor = ObsidianColors.Surface,
+            title = { Text("删除文件夹？", color = ObsidianColors.TextPrimary) },
+            text = { Text("仅删除自定义文件夹「${folder.name}」，其中 ${folderItems.size} 部影片会回到主海报墙。", color = ObsidianColors.TextSecondary) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        deleteConfirm = false
+                        store.deleteCustomFolder(folder.id)
+                        onBack()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Error, contentColor = Color.White),
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) { Text("确认删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirm = false }, modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))) {
+                    Text("取消", color = ObsidianColors.TextSecondary)
+                }
+            }
+        )
+    }
+}
+
+/* ==================== Cross-Cloud Duplicate Platform Picker ==================== */
+
+@Composable
+fun DuplicateConflictDialog(
+    conflicts: List<DuplicateConflict>,
+    adaptive: AdaptiveLayout,
+    onConfirm: (choices: Map<String, String>, remember: Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    if (conflicts.isEmpty()) return
+    val presentProviders = remember(conflicts) {
+        conflicts.flatMap { c -> c.options.map { it.provider.lowercase() } }.toSet()
+    }
+    val choices = remember(conflicts) {
+        mutableStateMapOf<String, String>().apply {
+            conflicts.forEach { c ->
+                val opts = c.options
+                val def = c.defaultProvider.takeIf { d -> opts.any { it.provider.equals(d, true) } }
+                    ?: opts.firstOrNull()?.provider
+                    ?: "quark"
+                put(c.conflictKey, def)
+            }
+        }
+    }
+    var rememberChoice by remember { mutableStateOf(true) }
+    val firstChipRequester = remember { FocusRequester() }
+    val confirmRequester = remember { FocusRequester() }
+    val isCompact = adaptive.sizeClass == ScreenSizeClass.COMPACT
+    LaunchedEffect(conflicts.size) {
+        delay(90L)
+        runCatching { firstChipRequester.requestFocus() }
+    }
+
+    fun providerLabel(p: String): String = when (p.lowercase()) {
+        "115" -> "115"
+        "baidu" -> "百度"
+        else -> "夸克"
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = ObsidianColors.Surface,
+            border = BorderStroke(1.dp, ObsidianColors.Border),
+            modifier = Modifier
+                .padding(horizontal = if (isCompact) 12.dp else 32.dp, vertical = 20.dp)
+                .widthIn(max = 720.dp)
+                .fillMaxWidth()
+                .heightIn(max = 720.dp)
+                .focusGroup()
+        ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(if (isCompact) 16.dp else 20.dp)) {
+                Text(
+                    text = "发现 ${conflicts.size} 部跨网盘重复影片",
+                    color = ObsidianColors.TextPrimary,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "同一部影片在多个网盘都有片源，请选择优先保留哪个网盘（去重后仍可随时重新同步找回）",
+                    color = ObsidianColors.TextMuted,
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Spacer(Modifier.height(12.dp))
+
+                val batchButtons = buildList {
+                    if ("quark" in presentProviders) add(Triple("quark", if (isCompact) "全选夸克" else "全部优先夸克", ObsidianColors.AmberDim to ObsidianColors.AmberBright))
+                    if ("115" in presentProviders) add(Triple("115", if (isCompact) "全选 115" else "全部优先 115", Color(0xFF102A43) to Color(0xFF7DD3FC)))
+                    if ("baidu" in presentProviders) add(Triple("baidu", if (isCompact) "全选百度" else "全部优先百度", Color(0xFF0F2A1D) to Color(0xFF86EFAC)))
+                }
+                if (batchButtons.isNotEmpty()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        batchButtons.forEach { (prov, label, colorsPair) ->
+                            OutlinedButton(
+                                onClick = {
+                                    conflicts.forEach { c ->
+                                        if (c.options.any { it.provider.equals(prov, true) }) {
+                                            choices[c.conflictKey] = prov
+                                        }
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, colorsPair.second.copy(alpha = 0.55f)),
+                                colors = ButtonDefaults.outlinedButtonColors(containerColor = colorsPair.first, contentColor = colorsPair.second),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
+                            ) {
+                                Text(label, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, fontSize = 12.sp, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
+                HorizontalDivider(color = ObsidianColors.BorderSubtle)
+                Spacer(Modifier.height(8.dp))
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f, fill = false)
+                ) {
+                    items(conflicts.size, key = { idx -> conflicts[idx].conflictKey }) { cIdx ->
+                        val conflict = conflicts[cIdx]
+                        val selected = choices[conflict.conflictKey] ?: conflict.defaultProvider
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = ObsidianColors.Card,
+                            border = BorderStroke(1.dp, ObsidianColors.BorderSubtle),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = conflict.title,
+                                        color = ObsidianColors.TextPrimary,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (conflict.year != null) {
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = conflict.year.toString(),
+                                            color = ObsidianColors.TextMuted,
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                val useVerticalOptions = isCompact && conflict.options.size >= 3
+                                @Composable
+                                fun optionButton(oIdx: Int, opt: DuplicateProviderOption, btnModifier: Modifier) {
+                                    val isSel = opt.provider.equals(selected, ignoreCase = true)
+                                    val metaParts = buildList {
+                                        add("${opt.fileCount}个文件")
+                                        if (opt.bestResolution.isNotBlank()) add(opt.bestResolution)
+                                        formatFileSize(opt.totalSize).takeIf { it.isNotBlank() }?.let { add(it) }
+                                    }.joinToString(" · ")
+                                    val chipBg = when (opt.provider.lowercase()) {
+                                        "115" -> Color(0xFF102A43)
+                                        "baidu" -> Color(0xFF0F2A1D)
+                                        else -> ObsidianColors.AmberDim
+                                    }
+                                    val chipFg = when (opt.provider.lowercase()) {
+                                        "115" -> Color(0xFF7DD3FC)
+                                        "baidu" -> Color(0xFF86EFAC)
+                                        else -> ObsidianColors.AmberBright
+                                    }
+                                    OutlinedButton(
+                                        onClick = { choices[conflict.conflictKey] = opt.provider },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(
+                                            if (isSel) 2.dp else 1.dp,
+                                            if (isSel) ObsidianColors.AmberBright else ObsidianColors.Border
+                                        ),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            containerColor = if (isSel) chipBg else ObsidianColors.SurfaceElevated,
+                                            contentColor = if (isSel) chipFg else ObsidianColors.TextSecondary
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 7.dp),
+                                        modifier = btnModifier
+                                            .let { m -> if (cIdx == 0 && oIdx == 0) m.focusRequester(firstChipRequester) else m }
+                                            .tvFocusHighlight(RoundedCornerShape(10.dp))
+                                    ) {
+                                        Column(
+                                            horizontalAlignment = if (useVerticalOptions) Alignment.Start else Alignment.CenterHorizontally,
+                                            modifier = if (useVerticalOptions) Modifier.fillMaxWidth() else Modifier
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text(
+                                                    text = (if (isSel) "✓ " else "") + providerLabel(opt.provider),
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 13.sp,
+                                                    maxLines = 1
+                                                )
+                                                if (useVerticalOptions) {
+                                                    Spacer(Modifier.width(8.dp))
+                                                    Text(
+                                                        text = metaParts,
+                                                        color = if (isSel) chipFg.copy(alpha = 0.9f) else ObsidianColors.TextMuted,
+                                                        fontSize = 11.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                            if (!useVerticalOptions) {
+                                                Text(
+                                                    text = metaParts,
+                                                    color = if (isSel) chipFg.copy(alpha = 0.9f) else ObsidianColors.TextMuted,
+                                                    fontSize = 10.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            } else if (opt.sampleFileName.isNotBlank()) {
+                                                Text(
+                                                    text = opt.sampleFileName,
+                                                    color = ObsidianColors.TextMuted,
+                                                    fontSize = 10.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (useVerticalOptions) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                        conflict.options.forEachIndexed { oIdx, opt ->
+                                            optionButton(oIdx, opt, Modifier.fillMaxWidth())
+                                        }
+                                    }
+                                } else {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        conflict.options.forEachIndexed { oIdx, opt ->
+                                            optionButton(oIdx, opt, Modifier.weight(1f))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { rememberChoice = !rememberChoice }
+                        .tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) {
+                    Checkbox(
+                        checked = rememberChoice,
+                        onCheckedChange = { rememberChoice = it },
+                        modifier = Modifier.focusable(false),
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = ObsidianColors.Amber,
+                            uncheckedColor = ObsidianColors.TextMuted,
+                            checkmarkColor = ObsidianColors.OnAmber
+                        )
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "记住本次选择（下次同步自动处理）",
+                        color = ObsidianColors.TextSecondary,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, ObsidianColors.Border),
+                        modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) { Text("暂不处理", color = ObsidianColors.TextSecondary) }
+                    Button(
+                        onClick = { onConfirm(choices.toMap(), rememberChoice) },
+                        colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Amber, contentColor = ObsidianColors.OnAmber),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f).focusRequester(confirmRequester).tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) { Text("确认并去重", fontWeight = FontWeight.Bold) }
+                }
+            }
+        }
+    }
+}
+
+/* ==================== Adaptive Settings Screen ==================== */
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     config: AppConfig,
@@ -1741,6 +3616,7 @@ fun SettingsScreen(
     libraryCount: Int,
     quarkLoggedIn: Boolean,
     net115LoggedIn: Boolean,
+    baiduLoggedIn: Boolean = false,
     adaptive: AdaptiveLayout,
     externalPlayers: List<ExternalPlayerOption> = emptyList(),
     contentFocusRequester: FocusRequester? = null,
@@ -1748,6 +3624,9 @@ fun SettingsScreen(
     onLoginClick: (String) -> Unit,
     onLogoutQuarkClick: () -> Unit,
     onLogout115Click: () -> Unit,
+    onLogoutBaiduClick: () -> Unit = {},
+    onAddBaiduFolderClick: () -> Unit = {},
+    onClearDuplicatePlatformChoices: () -> Unit = {},
     onUpdateAutoMatch: (Boolean) -> Unit,
     onUpdateSmartIntentFilter: (Boolean) -> Unit,
     onUpdatePreferOriginalStream: (Boolean) -> Unit,
@@ -1768,7 +3647,7 @@ fun SettingsScreen(
     availableUpdate: AppUpdateInfo? = null,
     onCheckUpdate: () -> Unit
 ) {
-    val loggedIn = quarkLoggedIn || net115LoggedIn
+    val loggedIn = quarkLoggedIn || net115LoggedIn || baiduLoggedIn
     val hPad = adaptive.horizontalPadding
     val scroll = rememberScrollState()
     val scope = rememberCoroutineScope()
@@ -1795,6 +3674,8 @@ fun SettingsScreen(
     var autoCloudSync by remember(config.autoCloudSync) { mutableStateOf(config.autoCloudSync) }
     var cloudSyncing by remember { mutableStateOf(false) }
     var cloudSyncMsg by remember { mutableStateOf("") }
+    var pendingConfirm by remember { mutableStateOf<Triple<String, String, () -> Unit>?>(null) }
+    val isCompact = adaptive.sizeClass == ScreenSizeClass.COMPACT
 
     fun Modifier.leftToSidebar(): Modifier =
         if (sidebarFocusRequester != null) this.focusProperties { left = sidebarFocusRequester } else this
@@ -1816,6 +3697,43 @@ fun SettingsScreen(
 
             // Quark Account Card
             SettingsCard(title = "夸克网盘账号") {
+                @Composable
+                fun quarkActionBtn(btnMod: Modifier = Modifier) {
+                    if (quarkLoggedIn) {
+                        OutlinedButton(
+                            onClick = {
+                                pendingConfirm = Triple("退出夸克账号？", "退出后仅清除本机夸克登录凭据与夸克同步目录，不会删除网盘原文件。") {
+                                    onLogoutQuarkClick()
+                                }
+                            },
+                            border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.5f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = btnMod
+                                .optionalFocusRequester(contentFocusRequester)
+                                .leftToSidebar()
+                                .tvFocusHighlight(RoundedCornerShape(10.dp))
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.Logout, null, tint = ObsidianColors.Error, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("退出", color = ObsidianColors.Error, maxLines = 1, softWrap = false)
+                        }
+                    } else {
+                        Button(
+                            onClick = { onLoginClick("quark") },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ObsidianColors.Amber,
+                                contentColor = ObsidianColors.OnAmber
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = btnMod
+                                .optionalFocusRequester(contentFocusRequester)
+                                .leftToSidebar()
+                                .tvFocusHighlight(RoundedCornerShape(10.dp))
+                        ) {
+                            Text("登录夸克", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
@@ -1844,7 +3762,9 @@ fun SettingsScreen(
                         Text(
                             text = if (quarkLoggedIn) (config.user?.nickname ?: "夸克用户") else "未登录",
                             color = ObsidianColors.TextPrimary,
-                            style = MaterialTheme.typography.titleLarge
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         val member = config.member
                         val capText = if (quarkLoggedIn && member != null && member.totalCapacity > 0L) {
@@ -1856,43 +3776,56 @@ fun SettingsScreen(
                         }
                         Text(capText, color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
                     }
-                    if (quarkLoggedIn) {
-                        OutlinedButton(
-                            onClick = onLogoutQuarkClick,
-                            border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.5f)),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .optionalFocusRequester(contentFocusRequester)
-                                .leftToSidebar()
-                                .tvFocusHighlight(RoundedCornerShape(10.dp))
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.Logout, null, tint = ObsidianColors.Error, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("退出", color = ObsidianColors.Error)
-                        }
-                    } else {
-                        Button(
-                            onClick = { onLoginClick("quark") },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = ObsidianColors.Amber,
-                                contentColor = ObsidianColors.OnAmber
-                            ),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .optionalFocusRequester(contentFocusRequester)
-                                .leftToSidebar()
-                                .tvFocusHighlight(RoundedCornerShape(10.dp))
-                        ) {
-                            Text("登录夸克", fontWeight = FontWeight.Bold)
-                        }
+                    if (!isCompact) {
+                        Spacer(Modifier.width(10.dp))
+                        quarkActionBtn()
                     }
+                }
+                if (isCompact) {
+                    Spacer(Modifier.height(10.dp))
+                    quarkActionBtn(Modifier.fillMaxWidth())
                 }
             }
 
             Spacer(Modifier.height(14.dp))
 
             // 115 Cloud Drive Account Card
-            SettingsCard(title = "115 网盘账号（双云盘共存）") {
+            SettingsCard(title = "115 网盘账号（多云盘共建海报墙）") {
+                @Composable
+                fun net115ActionBtn(btnMod: Modifier = Modifier) {
+                    if (net115LoggedIn) {
+                        OutlinedButton(
+                            onClick = {
+                                pendingConfirm = Triple("断开 115 网盘？", "断开后将清除本机 115 登录态与 115 同步目录，不会删除网盘原文件。") {
+                                    onLogout115Click()
+                                }
+                            },
+                            border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.5f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = btnMod
+                                .leftToSidebar()
+                                .tvFocusHighlight(RoundedCornerShape(10.dp))
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.Logout, null, tint = ObsidianColors.Error, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("断开", color = ObsidianColors.Error, maxLines = 1, softWrap = false)
+                        }
+                    } else {
+                        Button(
+                            onClick = { onLoginClick("115") },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ObsidianColors.Amber,
+                                contentColor = ObsidianColors.OnAmber
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = btnMod
+                                .leftToSidebar()
+                                .tvFocusHighlight(RoundedCornerShape(10.dp))
+                        ) {
+                            Text("连接 115", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
@@ -1921,7 +3854,9 @@ fun SettingsScreen(
                         Text(
                             text = if (net115LoggedIn) (config.user115?.nickname ?: "115 用户") else "未连接 115 网盘",
                             color = ObsidianColors.TextPrimary,
-                            style = MaterialTheme.typography.titleLarge
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         val m115 = config.member115
                         val cap115 = if (net115LoggedIn && m115 != null && m115.totalCapacity > 0L) {
@@ -1929,38 +3864,142 @@ fun SettingsScreen(
                         } else if (net115LoggedIn) {
                             "已连接 115 网盘 · 支持原画直链与在线转码流"
                         } else {
-                            "支持 115 App 扫码、网页登录与 Cookie 导入，可与夸克同库共存"
+                            "支持 115 App 扫码、网页登录与 Cookie 导入，可与夸克/百度共存"
                         }
                         Text(cap115, color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
                     }
-                    if (net115LoggedIn) {
-                        OutlinedButton(
-                            onClick = onLogout115Click,
-                            border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.5f)),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .leftToSidebar()
-                                .tvFocusHighlight(RoundedCornerShape(10.dp))
+                    if (!isCompact) {
+                        Spacer(Modifier.width(10.dp))
+                        net115ActionBtn()
+                    }
+                }
+                if (isCompact) {
+                    Spacer(Modifier.height(10.dp))
+                    net115ActionBtn(Modifier.fillMaxWidth())
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // Baidu Netdisk Account Card
+            SettingsCard(title = "百度网盘账号（三云盘共建海报墙）") {
+                @Composable
+                fun baiduActionsRow(fullWidth: Boolean) {
+                    if (baiduLoggedIn) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = if (fullWidth) Modifier.fillMaxWidth() else Modifier
                         ) {
-                            Icon(Icons.AutoMirrored.Rounded.Logout, null, tint = ObsidianColors.Error, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("断开", color = ObsidianColors.Error)
+                            OutlinedButton(
+                                onClick = { onLoginClick("baidu") },
+                                border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.6f)),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.leftToSidebar().tvFocusHighlight(RoundedCornerShape(10.dp))
+                            ) {
+                                Text("重新登录", color = ObsidianColors.AmberBright, maxLines = 1, softWrap = false)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    pendingConfirm = Triple("断开百度网盘？", "断开后将清除本机百度登录凭据与百度同步目录，不会删除网盘原文件。") {
+                                        onLogoutBaiduClick()
+                                    }
+                                },
+                                border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.5f)),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.Logout, null, tint = ObsidianColors.Error, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("断开百度", color = ObsidianColors.Error, maxLines = 1, softWrap = false)
+                            }
+                            OutlinedButton(
+                                onClick = onAddBaiduFolderClick,
+                                border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.65f)),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.leftToSidebar().tvFocusHighlight(RoundedCornerShape(10.dp))
+                            ) {
+                                Icon(Icons.Rounded.Add, null, tint = ObsidianColors.AmberBright, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("添加百度目录", color = ObsidianColors.AmberBright, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                            }
                         }
                     } else {
                         Button(
-                            onClick = { onLoginClick("115") },
+                            onClick = { onLoginClick("baidu") },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = ObsidianColors.Amber,
                                 contentColor = ObsidianColors.OnAmber
                             ),
                             shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
+                            modifier = (if (fullWidth) Modifier.fillMaxWidth() else Modifier)
                                 .leftToSidebar()
                                 .tvFocusHighlight(RoundedCornerShape(10.dp))
                         ) {
-                            Text("连接 115", fontWeight = FontWeight.Bold)
+                            Text("连接百度网盘", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                         }
                     }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(CircleShape)
+                            .background(ObsidianColors.Card),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val avatarBaidu = config.userBaidu?.avatar.orEmpty()
+                        if (baiduLoggedIn && avatarBaidu.isNotBlank()) {
+                            AsyncImage(
+                                model = avatarBaidu,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Icon(Icons.Rounded.Person, null, tint = ObsidianColors.Amber, modifier = Modifier.size(28.dp))
+                        }
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        val baiduNick = config.userBaidu?.nickname.orEmpty().ifBlank { "百度网盘用户" }
+                        Text(
+                            text = if (baiduLoggedIn) baiduNick else "未连接百度网盘",
+                            color = ObsidianColors.TextPrimary,
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val mBaidu = config.memberBaidu
+                        val capBaidu = if (baiduLoggedIn && mBaidu != null && mBaidu.totalCapacity > 0L) {
+                            "已用 ${formatFileSize(mBaidu.useCapacity)} / 共 ${formatFileSize(mBaidu.totalCapacity)}"
+                        } else if (baiduLoggedIn) {
+                            "已连接百度网盘 · 支持直链代理与云端转码流"
+                        } else {
+                            "支持百度 App 扫码与 BDUSS + STOKEN Cookie 导入，与夸克、115 共存"
+                        }
+                        Text(capBaidu, color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.labelMedium)
+                        if (baiduLoggedIn) {
+                            val mType = config.memberBaidu?.memberType.orEmpty()
+                            if (mType.isNotBlank()) {
+                                Text("会员类型：$mType", color = ObsidianColors.AmberBright, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                    if (!isCompact && !baiduLoggedIn) {
+                        Spacer(Modifier.width(10.dp))
+                        baiduActionsRow(fullWidth = false)
+                    }
+                }
+                if (isCompact || baiduLoggedIn) {
+                    Spacer(Modifier.height(10.dp))
+                    baiduActionsRow(fullWidth = true)
                 }
             }
 
@@ -1969,7 +4008,14 @@ fun SettingsScreen(
             // Library & Poster Matching Card
             SettingsCard(title = "影视库与高清海报匹配") {
                 val rootsDesc = if (config.scanRoots.isEmpty()) "全部已登录网盘文件（可在「网盘」页勾选专属文件夹）"
-                else config.scanRoots.joinToString("、") { (if (it.provider == "115") "[115]" else "[夸克]") + it.name }
+                else config.scanRoots.joinToString("、") { root ->
+                    val badge = when (root.provider.lowercase()) {
+                        "115" -> "[115]"
+                        "baidu" -> "[百度]"
+                        else -> "[夸克]"
+                    }
+                    badge + root.name
+                }
                 Text("同步目录：$rootsDesc", color = ObsidianColors.TextSecondary, style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.height(10.dp))
 
@@ -1992,6 +4038,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(12.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Button(
@@ -2002,35 +4049,80 @@ fun SettingsScreen(
                             contentColor = ObsidianColors.OnAmber
                         ),
                         shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f).leftToSidebar().tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
-                        Icon(Icons.Rounded.Sync, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("同步片库", fontWeight = FontWeight.Bold)
+                        Icon(Icons.Rounded.Sync, null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("同步片库", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         enabled = libraryCount > 0,
                         onClick = onEnrichPosters,
                         border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.5f)),
                         shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
-                        Icon(Icons.Rounded.AutoAwesome, null, tint = ObsidianColors.Amber, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("补全缺失海报", color = ObsidianColors.AmberBright)
+                        Icon(Icons.Rounded.AutoAwesome, null, tint = ObsidianColors.Amber, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("补全缺失海报", color = ObsidianColors.AmberBright, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
 
                 Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TextButton(enabled = loggedIn, onClick = onDeepReorganize, modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))) {
-                        Text("深度智能重整片库", color = ObsidianColors.AmberBright)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    TextButton(
+                        enabled = loggedIn,
+                        onClick = {
+                            pendingConfirm = Triple("深度智能重整片库？", "将强制重新匹配与校正全部影视海报、分类及片源关联（已手动锁定的条目保留）。") {
+                                onDeepReorganize()
+                            }
+                        },
+                        modifier = Modifier.leftToSidebar().tvFocusHighlight(RoundedCornerShape(8.dp))
+                    ) {
+                        Text("深度智能重整片库", color = ObsidianColors.AmberBright, maxLines = 1, softWrap = false)
                     }
                     TextButton(onClick = onClearCovers, modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))) {
-                        Text("清理海报缓存", color = ObsidianColors.TextSecondary)
+                        Text("清理海报缓存", color = ObsidianColors.TextSecondary, maxLines = 1, softWrap = false)
                     }
-                    TextButton(onClick = onClearLibrary, modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))) {
-                        Text("清空本地片库 ($libraryCount)", color = ObsidianColors.Error)
+                    TextButton(
+                        onClick = {
+                            pendingConfirm = Triple("清空本地片库？", "将清除本机索引与片库列表（共 $libraryCount 部），不会删除任何网盘原文件。") {
+                                onClearLibrary()
+                            }
+                        },
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                    ) {
+                        Text("清空本地片库 ($libraryCount)", color = ObsidianColors.Error, maxLines = 1, softWrap = false)
+                    }
+                }
+                if (config.duplicatePlatformChoices.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    HorizontalDivider(color = ObsidianColors.BorderSubtle)
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = {
+                            pendingConfirm = Triple("清除重复平台记忆？", "清除已保存的 ${config.duplicatePlatformChoices.size} 条跨网盘优先选择后，下次同步将重新弹出选择窗口。") {
+                                onClearDuplicatePlatformChoices()
+                            }
+                        },
+                        border = BorderStroke(1.dp, ObsidianColors.Error.copy(alpha = 0.55f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().leftToSidebar().tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) {
+                        Icon(Icons.Rounded.DeleteOutline, null, tint = ObsidianColors.Error, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "清除跨网盘重复平台记忆 (${config.duplicatePlatformChoices.size} 条)",
+                            color = ObsidianColors.Error,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -2058,21 +4150,39 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth().leftToSidebar()
                 )
                 Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                if (isCompact) {
                     TvSafeTextField(
                         value = tmdbApiBaseInput,
                         onValueChange = { tmdbApiBaseInput = it },
                         label = "API Base",
                         isTv = adaptive.isTv,
-                        modifier = Modifier.weight(1f).leftToSidebar()
+                        modifier = Modifier.fillMaxWidth().leftToSidebar()
                     )
+                    Spacer(Modifier.height(8.dp))
                     TvSafeTextField(
                         value = tmdbImageBaseInput,
                         onValueChange = { tmdbImageBaseInput = it },
                         label = "图片 CDN Base",
                         isTv = adaptive.isTv,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.fillMaxWidth().leftToSidebar()
                     )
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        TvSafeTextField(
+                            value = tmdbApiBaseInput,
+                            onValueChange = { tmdbApiBaseInput = it },
+                            label = "API Base",
+                            isTv = adaptive.isTv,
+                            modifier = Modifier.weight(1f).leftToSidebar()
+                        )
+                        TvSafeTextField(
+                            value = tmdbImageBaseInput,
+                            onValueChange = { tmdbImageBaseInput = it },
+                            label = "图片 CDN Base",
+                            isTv = adaptive.isTv,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
                 if (tmdbTestMsg.isNotBlank()) {
                     Text(
@@ -2083,7 +4193,10 @@ fun SettingsScreen(
                     )
                 }
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Button(
                         onClick = {
                             if (!adaptive.isTv) focusManager.clearFocus()
@@ -2094,8 +4207,8 @@ fun SettingsScreen(
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Amber, contentColor = ObsidianColors.OnAmber),
                         shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
-                    ) { Text("保存 TMDB 设置", fontWeight = FontWeight.Bold) }
+                        modifier = Modifier.leftToSidebar().tvFocusHighlight(RoundedCornerShape(10.dp))
+                    ) { Text("保存 TMDB 设置", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false) }
                     OutlinedButton(
                         enabled = !testingTmdb,
                         onClick = {
@@ -2182,7 +4295,8 @@ fun SettingsScreen(
                     )
                 }
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                @Composable
+                fun pullLanBtn(btnMod: Modifier) {
                     Button(
                         enabled = !lanSyncing && lanSyncUrlInput.isNotBlank(),
                         onClick = {
@@ -2201,28 +4315,56 @@ fun SettingsScreen(
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Amber, contentColor = ObsidianColors.OnAmber),
                         shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
+                        modifier = btnMod.leftToSidebar().tvFocusHighlight(RoundedCornerShape(10.dp))
                     ) {
                         Icon(Icons.Rounded.CloudDownload, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("从电脑拉取", fontWeight = FontWeight.Bold)
+                        Text("从电脑拉取", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                     }
-                    OutlinedButton(
-                        onClick = onExportSyncJson,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, ObsidianColors.Border),
-                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
-                    ) {
-                        Icon(Icons.Rounded.UploadFile, null, tint = ObsidianColors.TextPrimary, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("导出 JSON", color = ObsidianColors.TextPrimary)
+                }
+                if (isCompact) {
+                    pullLanBtn(Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = onExportSyncJson,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, ObsidianColors.Border),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            modifier = Modifier.weight(1f).leftToSidebar().tvFocusHighlight(RoundedCornerShape(10.dp))
+                        ) {
+                            Icon(Icons.Rounded.UploadFile, null, tint = ObsidianColors.TextPrimary, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("导出 JSON", color = ObsidianColors.TextPrimary, maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = onImportSyncJson,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, ObsidianColors.Border),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                            modifier = Modifier.weight(1f).tvFocusHighlight(RoundedCornerShape(10.dp))
+                        ) { Text("导入 JSON", color = ObsidianColors.TextPrimary, maxLines = 1, softWrap = false) }
                     }
-                    OutlinedButton(
-                        onClick = onImportSyncJson,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, ObsidianColors.Border),
-                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
-                    ) { Text("导入 JSON", color = ObsidianColors.TextPrimary) }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        pullLanBtn(Modifier.weight(1f))
+                        OutlinedButton(
+                            onClick = onExportSyncJson,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, ObsidianColors.Border),
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                        ) {
+                            Icon(Icons.Rounded.UploadFile, null, tint = ObsidianColors.TextPrimary, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("导出 JSON", color = ObsidianColors.TextPrimary, maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = onImportSyncJson,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, ObsidianColors.Border),
+                            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                        ) { Text("导入 JSON", color = ObsidianColors.TextPrimary, maxLines = 1, softWrap = false) }
+                    }
                 }
             }
 
@@ -2431,6 +4573,30 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(if (adaptive.isTv) 72.dp else 24.dp))
         }
+    }
+
+    pendingConfirm?.let { (title, message, action) ->
+        AlertDialog(
+            onDismissRequest = { pendingConfirm = null },
+            containerColor = ObsidianColors.Surface,
+            title = { Text(title, color = ObsidianColors.TextPrimary) },
+            text = { Text(message, color = ObsidianColors.TextSecondary) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingConfirm = null
+                        action()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ObsidianColors.Error, contentColor = Color.White),
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(10.dp))
+                ) { Text("确认继续", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingConfirm = null }, modifier = Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))) {
+                    Text("取消", color = ObsidianColors.TextSecondary)
+                }
+            }
+        )
     }
 }
 

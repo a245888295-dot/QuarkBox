@@ -51,6 +51,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Movie
@@ -113,6 +115,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.quarkbox.app.data.AppUpdateInfo
+import com.quarkbox.app.data.BaiduClient
+import com.quarkbox.app.data.CustomFolder
+import com.quarkbox.app.data.DuplicateConflict
 import com.quarkbox.app.data.ExternalPlayerLauncher
 import com.quarkbox.app.data.ExternalPlayerOption
 import com.quarkbox.app.data.LibrarySyncService
@@ -129,6 +134,8 @@ import com.quarkbox.app.ui.components.tvFocusHighlight
 import com.quarkbox.app.ui.screens.AppUpdateDialog
 import com.quarkbox.app.ui.screens.CloudBrowserScreen
 import com.quarkbox.app.ui.screens.ContinueWatchingScreen
+import com.quarkbox.app.ui.screens.CustomFolderDetailScreen
+import com.quarkbox.app.ui.screens.DuplicateConflictDialog
 import com.quarkbox.app.ui.screens.HomeLibraryScreen
 import com.quarkbox.app.ui.screens.MediaDetailScreen
 import com.quarkbox.app.ui.screens.QuarkLoginDialog
@@ -200,6 +207,7 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
     val store = app.store
     val quark = app.quarkClient
     val net115 = app.netdisk115Client
+    val baidu = app.baiduClient
     val metadata = app.metadataService
     val scanner = app.scanner
     val context = LocalContext.current
@@ -211,17 +219,23 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
     val progressMap by store.progressFlow.collectAsState()
     val prefs by store.prefsFlow.collectAsState()
     val scanState by scanner.stateFlow.collectAsState()
+    val pendingDuplicateConflicts by scanner.pendingDuplicateConflicts.collectAsState()
 
     val quarkLoggedIn = config.cookies.contains("__puus=") || config.cookies.contains("__pus=")
     val net115LoggedIn = config.cookies115.contains("UID=") &&
         (config.cookies115.contains("CID=") || config.cookies115.contains("SEID=") || config.cookies115.contains("KID="))
-    val loggedIn = quarkLoggedIn || net115LoggedIn
+    val baiduLoggedIn = config.cookiesBaidu.contains("BDUSS=")
+    val loggedIn = quarkLoggedIn || net115LoggedIn || baiduLoggedIn
 
     var currentTab by rememberSaveable { mutableStateOf(AppTab.LIBRARY) }
     var selectedDetailId by rememberSaveable { mutableStateOf<String?>(null) }
+    var cinemaDesignMode by rememberSaveable { mutableStateOf(false) }
+    var selectedCustomFolderId by rememberSaveable { mutableStateOf<String?>(null) }
     var openRematchOnDetail by remember { mutableStateOf(false) }
     var showLoginDialog by remember { mutableStateOf(false) }
     var loginInitialProvider by remember { mutableStateOf("quark") }
+    var cloudRequestedProvider by remember { mutableStateOf<String?>(null) }
+    var cloudRequestedProviderToken by remember { mutableIntStateOf(0) }
     val detectedExternalPlayers = remember(context) { ExternalPlayerLauncher.detectInstalledPlayers(context) }
     var pendingExternalPick by remember { mutableStateOf<Pair<MediaItem, MediaFile>?>(null) }
 
@@ -327,12 +341,15 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
     }
 
     // Silently refresh account info & pull Quark cloud sync snapshot on launch / Quark login
-    LaunchedEffect(quarkLoggedIn, net115LoggedIn) {
+    LaunchedEffect(quarkLoggedIn, net115LoggedIn, baiduLoggedIn) {
         if (quarkLoggedIn && config.user == null) {
             runCatching { quark.validateAndSave() }
         }
         if (net115LoggedIn && config.user115 == null) {
             runCatching { net115.validateAndSave() }
+        }
+        if (baiduLoggedIn && config.userBaidu == null) {
+            runCatching { baidu.validateAndSave() }
         }
         if (quarkLoggedIn && store.config.autoCloudSync) {
             val res = LibrarySyncService.pullFromQuarkCloud(store, quark)
@@ -361,21 +378,45 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
         scope.launch { snackbarHostState.showSnackbar("正在解析原画直链并调起外部播放器…") }
         scope.launch {
             try {
-                val is115 = file.provider.equals("115", ignoreCase = true)
-                val info = if (is115) {
-                    val pc = file.pickCode.ifBlank { file.fid }
-                    net115.getPlayStream(pc, prefer = "original")
-                } else {
-                    quark.getPlayStream(file.fid, prefer = "original")
+                val prov = file.provider.trim().lowercase()
+                val is115 = prov == "115"
+                val isBaidu = prov == "baidu"
+                val info = when {
+                    is115 -> {
+                        val pc = file.pickCode.ifBlank { file.fid }
+                        net115.getPlayStream(pc, prefer = "original")
+                    }
+                    isBaidu -> baidu.getPlayStream(
+                        file.fid,
+                        file.pickCode.ifBlank { file.path },
+                        prefer = "original"
+                    )
+                    else -> quark.getPlayStream(file.fid, prefer = "original")
                 }
                 val target = info.all.firstOrNull {
                     it.resolution.equals("original", true) || it.resolution.equals("raw", true) || it.format.equals("direct", true)
                 } ?: info.selected
                 val isDirect = target.resolution.equals("original", true) || target.resolution.equals("raw", true) || target.format.equals("direct", true)
-                val ck = if (is115) target.cookie.ifBlank { net115.cookie } else quark.cookie
-                val ua = if (is115) target.userAgent.ifBlank { Netdisk115Client.UA_115_BROWSER } else target.userAgent.ifBlank { QuarkClient.PC_CLIENT_UA }
-                val ref = if (is115) target.referer.ifBlank { Netdisk115Client.REFERER_115 } else target.referer.ifBlank { "https://pan.quark.cn/" }
-                val orig = if (is115) Netdisk115Client.ORIGIN_115 else "https://pan.quark.cn"
+                val ck = when {
+                    is115 -> target.cookie.ifBlank { net115.cookie }
+                    isBaidu -> target.cookie.ifBlank { baidu.cookie }
+                    else -> target.cookie.ifBlank { quark.cookie }
+                }
+                val ua = when {
+                    is115 -> target.userAgent.ifBlank { Netdisk115Client.UA_115_BROWSER }
+                    isBaidu -> target.userAgent.ifBlank { BaiduClient.UA_BAIDU_DOWNLOAD }
+                    else -> target.userAgent.ifBlank { QuarkClient.PC_CLIENT_UA }
+                }
+                val ref = when {
+                    is115 -> target.referer.ifBlank { Netdisk115Client.REFERER_115 }
+                    isBaidu -> target.referer.ifBlank { BaiduClient.REFERER_BAIDU }
+                    else -> target.referer.ifBlank { "https://pan.quark.cn/" }
+                }
+                val orig = when {
+                    is115 -> Netdisk115Client.ORIGIN_115
+                    isBaidu -> BaiduClient.ORIGIN_BAIDU
+                    else -> "https://pan.quark.cn"
+                }
                 val title = if (item.isTv && file.episode != null) "${item.title} · 第${file.episode}集" else item.title
                 ExternalPlayerLauncher.launch(
                     context = context,
@@ -433,9 +474,11 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
     val sidebarFocusRequesters = remember { AppTab.entries.associateWith { FocusRequester() } }
     val contentFocusRequester = remember { FocusRequester() }
     val detailFocusRequester = remember { FocusRequester() }
+    val folderDetailFocusRequester = remember { FocusRequester() }
     val rightPaneFocusRequester = remember { FocusRequester() }
     var sidebarHasFocus by remember { mutableStateOf(false) }
     var detailHasFocus by remember { mutableStateOf(false) }
+    var folderDetailHasFocus by remember { mutableStateOf(false) }
     var anyAppFocus by remember { mutableStateOf(false) }
     var pendingFocusRightToken by remember { mutableIntStateOf(0) }
     var homeFocusRestoreToken by remember { mutableIntStateOf(0) }
@@ -498,6 +541,19 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
                     runCatching { sidebarFocusRequesters[currentTab]?.requestFocus() }
                 }
             }
+        }
+    }
+
+    LaunchedEffect(selectedCustomFolderId, isTvMode) {
+        if (selectedCustomFolderId == null) {
+            folderDetailHasFocus = false
+            return@LaunchedEffect
+        }
+        if (!isTvMode) return@LaunchedEffect
+        for (waitMs in longArrayOf(60L, 120L, 200L)) {
+            kotlinx.coroutines.delay(waitMs)
+            if (folderDetailHasFocus) break
+            runCatching { folderDetailFocusRequester.requestFocus() }
         }
     }
 
@@ -608,6 +664,15 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
                         tabFocusRequesters = sidebarFocusRequesters,
                         onSidebarFocusChanged = { sidebarHasFocus = it },
                         onMoveFocusRight = { tab -> moveFocusToRightForTab(tab) },
+                        cinemaDesignMode = cinemaDesignMode,
+                        onToggleCinemaDesignMode = {
+                            cinemaDesignMode = !cinemaDesignMode
+                            if (!cinemaDesignMode && selectedCustomFolderId == null) {
+                                homeFocusRestoreToken++
+                            }
+                            if (currentTab != AppTab.LIBRARY) currentTab = AppTab.LIBRARY
+                            if (isTvMode) pendingFocusRightToken++
+                        },
                         onSelectTab = { tab ->
                             rootKeyboardController?.hide()
                             hideSoftKeyboard(rootView, clearViewFocus = false)
@@ -634,17 +699,26 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
                 ) {
                     // Layer 1: Preserved Tab Content (stays mounted behind Detail so scroll/collection/folder state never resets)
                     val isDetailOpen = detailItem != null
+                    val selectedCustomFolder = selectedCustomFolderId?.let { fid ->
+                        config.customFolders.firstOrNull { it.id == fid }
+                    }
+                    LaunchedEffect(selectedCustomFolderId, selectedCustomFolder == null) {
+                        if (selectedCustomFolderId != null && selectedCustomFolder == null) {
+                            selectedCustomFolderId = null
+                        }
+                    }
+                    val isFolderOpen = selectedCustomFolder != null
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .focusProperties {
-                                if (isDetailOpen) {
+                                if (isDetailOpen || isFolderOpen) {
                                     enter = { FocusRequester.Cancel }
                                 }
                             }
                             .focusGroup()
                             .then(
-                                if (isDetailOpen) {
+                                if (isDetailOpen || isFolderOpen) {
                                     Modifier.clearAndSetSemantics { invisibleToUser() }
                                 } else {
                                     Modifier
@@ -683,8 +757,17 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
                                         adaptive = adaptive,
                                         loggedIn = loggedIn,
                                         contentFocusRequester = contentFocusRequester,
-                                        isVisible = (detailItem == null && isCurrentTarget),
+                                        isVisible = (detailItem == null && selectedCustomFolder == null && isCurrentTarget),
                                         restoreFocusToken = homeFocusRestoreToken,
+                                        cinemaDesignMode = cinemaDesignMode,
+                                        onToggleCinemaDesignMode = {
+                                            cinemaDesignMode = !cinemaDesignMode
+                                            if (isTvMode) homeFocusRestoreToken++
+                                        },
+                                        onOpenCustomFolder = { folder -> selectedCustomFolderId = folder.id },
+                                        onStatusMessage = { msg ->
+                                            scope.launch { snackbarHostState.showSnackbar(msg) }
+                                        },
                                         onLoginClick = { showLoginDialog = true },
                                         onChooseFolders = {
                                             currentTab = AppTab.CLOUD
@@ -727,6 +810,7 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
                                     AppTab.CLOUD -> CloudBrowserScreen(
                                         quarkClient = quark,
                                         netdisk115Client = net115,
+                                        baiduClient = baidu,
                                         config = config,
                                         quarkLoggedIn = quarkLoggedIn,
                                         net115LoggedIn = net115LoggedIn,
@@ -734,6 +818,8 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
                                         contentFocusRequester = contentFocusRequester,
                                         isVisible = (detailItem == null && isCurrentTarget),
                                         sidebarFocusRequester = if (adaptive.useNavigationRail) sidebarFocusRequesters[AppTab.CLOUD] else null,
+                                        requestedProvider = cloudRequestedProvider,
+                                        requestedProviderToken = cloudRequestedProviderToken,
                                         onLoginClick = { prov ->
                                             loginInitialProvider = prov
                                             showLoginDialog = true
@@ -767,6 +853,7 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
                                         libraryCount = library.size,
                                         quarkLoggedIn = quarkLoggedIn,
                                         net115LoggedIn = net115LoggedIn,
+                                        baiduLoggedIn = baiduLoggedIn,
                                         adaptive = adaptive,
                                         externalPlayers = detectedExternalPlayers,
                                         contentFocusRequester = contentFocusRequester,
@@ -782,6 +869,20 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
                                         onLogout115Click = {
                                             net115.clearAuth()
                                             scope.launch { snackbarHostState.showSnackbar("已断开 115 网盘") }
+                                        },
+                                        onLogoutBaiduClick = {
+                                            baidu.clearAuth()
+                                            scope.launch { snackbarHostState.showSnackbar("已断开百度网盘") }
+                                        },
+                                        onAddBaiduFolderClick = {
+                                            cloudRequestedProvider = "baidu"
+                                            cloudRequestedProviderToken++
+                                            currentTab = AppTab.CLOUD
+                                            if (isTvMode) pendingFocusRightToken++
+                                        },
+                                        onClearDuplicatePlatformChoices = {
+                                            store.clearDuplicatePlatformChoices()
+                                            scope.launch { snackbarHostState.showSnackbar("已清除跨网盘重复平台记忆") }
                                         },
                                         onUpdateAutoMatch = { enabled ->
                                             store.updateConfig { it.copy(autoMatch = enabled) }
@@ -871,6 +972,58 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
                     }
 
                     // Layer 2: MediaDetailScreen overlay (composed after Layer 1 so its BackHandler has highest priority)
+                    AnimatedContent(
+                        targetState = selectedCustomFolder?.id,
+                        transitionSpec = {
+                            (fadeIn(tween(220)) + slideInVertically(tween(260)) { it / 18 }) togetherWith
+                                (fadeOut(tween(160)) + slideOutVertically(tween(200)) { it / 20 })
+                        },
+                        label = "customFolderOverlay"
+                    ) { folderId ->
+                        val isCurrentFolder = folderId == selectedCustomFolder?.id
+                        val activeFolder = folderId?.let { id -> config.customFolders.firstOrNull { it.id == id } }
+                        if (activeFolder != null) {
+                            BackHandler(enabled = isCurrentFolder) {
+                                selectedCustomFolderId = null
+                                homeFocusRestoreToken++
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(ObsidianColors.Bg)
+                                    .onFocusChanged { if (isCurrentFolder) folderDetailHasFocus = it.hasFocus }
+                                    .focusProperties {
+                                        if (!isCurrentFolder) {
+                                            enter = { FocusRequester.Cancel }
+                                        }
+                                    }
+                                    .focusGroup()
+                            ) {
+                                CustomFolderDetailScreen(
+                                    folder = activeFolder,
+                                    allFolders = config.customFolders,
+                                    library = library,
+                                    progressMap = progressMap,
+                                    store = store,
+                                    adaptive = adaptive,
+                                    isVisible = isCurrentFolder,
+                                    designMode = cinemaDesignMode,
+                                    contentFocusRequester = folderDetailFocusRequester,
+                                    onToggleDesignMode = { cinemaDesignMode = !cinemaDesignMode },
+                                    onBack = {
+                                        selectedCustomFolderId = null
+                                        homeFocusRestoreToken++
+                                    },
+                                    onPlayItem = { it, fid -> launchPlayback(it.id, fid ?: it.defaultFid) },
+                                    onOpenDetail = { item ->
+                                        openRematchOnDetail = false
+                                        selectedDetailId = item.id
+                                    }
+                                )
+                            }
+                        }
+                    }
+
                     AnimatedContent(
                         targetState = detailItem?.id,
                         transitionSpec = {
@@ -1000,15 +1153,35 @@ private fun QuarkBoxRootApp(remoteDetected: Boolean = false) {
             QuarkLoginDialog(
                 quarkClient = quark,
                 netdisk115Client = net115,
+                baidu = baidu,
                 initialProvider = loginInitialProvider,
                 adaptive = adaptive,
                 onDismiss = { showLoginDialog = false },
                 onLoginSuccess = { prov ->
                     showLoginDialog = false
-                    val name = if (prov == "115") "115 网盘" else "夸克网盘"
+                    val name = when (prov) {
+                        "115" -> "115 网盘"
+                        "baidu" -> "百度网盘"
+                        else -> "夸克网盘"
+                    }
                     scope.launch {
                         snackbarHostState.showSnackbar("${name}已连接！可前往「网盘」勾选影视文件夹或直接同步")
                     }
+                }
+            )
+        }
+
+        if (pendingDuplicateConflicts.isNotEmpty()) {
+            DuplicateConflictDialog(
+                conflicts = pendingDuplicateConflicts,
+                adaptive = adaptive,
+                onDismiss = { scanner.dismissDuplicateConflicts() },
+                onConfirm = { choices, remember ->
+                    scanner.resolveDuplicateConflicts(choices, remember)
+                    if (quarkLoggedIn && store.config.autoCloudSync) {
+                        scope.launch { LibrarySyncService.pushToQuarkCloud(store, quark) }
+                    }
+                    scope.launch { snackbarHostState.showSnackbar("已完成跨网盘重复去重") }
                 }
             )
         }
@@ -1072,6 +1245,8 @@ private fun TabletNavigationChrome(
     tabFocusRequesters: Map<AppTab, FocusRequester> = emptyMap(),
     onSidebarFocusChanged: (Boolean) -> Unit = {},
     onMoveFocusRight: (AppTab) -> Boolean = { false },
+    cinemaDesignMode: Boolean = false,
+    onToggleCinemaDesignMode: () -> Unit = {},
     onSelectTab: (AppTab) -> Unit
 ) {
     if (adaptive.useWideSidebar) {
@@ -1217,6 +1392,37 @@ private fun TabletNavigationChrome(
                     }
                 }
             }
+
+            Spacer(Modifier.height(10.dp))
+            Surface(
+                onClick = onToggleCinemaDesignMode,
+                shape = RoundedCornerShape(12.dp),
+                color = if (cinemaDesignMode) ObsidianColors.Amber else ObsidianColors.Card,
+                border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.75f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .tvFocusHighlight(RoundedCornerShape(12.dp), focusedScale = 1.03f)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Icon(
+                        imageVector = if (cinemaDesignMode) Icons.Rounded.CheckCircle else Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = if (cinemaDesignMode) ObsidianColors.OnAmber else ObsidianColors.AmberBright,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (cinemaDesignMode) "完成设计" else "自设计私人影院",
+                        color = if (cinemaDesignMode) ObsidianColors.OnAmber else ObsidianColors.AmberBright,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
         }
     } else {
         // Medium Tablet / Foldable / Landscape Phone compact NavigationRail
@@ -1283,6 +1489,36 @@ private fun TabletNavigationChrome(
                         unselectedTextColor = ObsidianColors.TextMuted
                     )
                 )
+            }
+            Spacer(Modifier.height(6.dp))
+            Surface(
+                onClick = onToggleCinemaDesignMode,
+                shape = RoundedCornerShape(12.dp),
+                color = if (cinemaDesignMode) ObsidianColors.Amber else ObsidianColors.Card,
+                border = BorderStroke(1.dp, ObsidianColors.Amber.copy(alpha = 0.75f)),
+                modifier = Modifier
+                    .padding(horizontal = 6.dp)
+                    .fillMaxWidth()
+                    .tvFocusHighlight(RoundedCornerShape(12.dp), focusedScale = 1.03f)
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                ) {
+                    Icon(
+                        imageVector = if (cinemaDesignMode) Icons.Rounded.CheckCircle else Icons.Rounded.AutoAwesome,
+                        contentDescription = "自设计私人影院",
+                        tint = if (cinemaDesignMode) ObsidianColors.OnAmber else ObsidianColors.AmberBright,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = if (cinemaDesignMode) "完成设计" else "自设计",
+                        color = if (cinemaDesignMode) ObsidianColors.OnAmber else ObsidianColors.AmberBright,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
             }
         }
     }

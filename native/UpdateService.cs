@@ -41,7 +41,7 @@ namespace QuarkBoxNative
 
     public static class UpdateService
     {
-        public const string CurrentVersion = "2.1.0";
+        public const string CurrentVersion = "2.2.0";
         public const string RepoOwner = "hongyanmo";
         public const string RepoName = "QuarkBox";
         public const string RepoUrl = "https://github.com/hongyanmo/QuarkBox";

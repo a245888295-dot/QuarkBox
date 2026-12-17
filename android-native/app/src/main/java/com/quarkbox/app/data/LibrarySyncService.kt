@@ -71,6 +71,13 @@ object LibrarySyncService {
             put("scanRoots", rootsArr)
             put("library", itemsArr)
             put("progress", progObj)
+            put("customFolders", JSONArray().apply { cfg.customFolders.forEach { put(it.toJson()) } })
+            put("duplicatePlatformChoices", JSONObject().apply {
+                cfg.duplicatePlatformChoices.forEach { (k, v) -> put(k, v) }
+            })
+            put("deletedCustomFolders", JSONObject().apply {
+                cfg.deletedCustomFolders.forEach { (k, v) -> put(k, v) }
+            })
         }.toString(2)
     }
 
@@ -151,6 +158,79 @@ object LibrarySyncService {
                 if (sr.fid.isNotBlank() && seen.add(key)) mergedRoots.add(sr)
             }
             store.updateConfig { it.copy(scanRoots = mergedRoots) }
+        }
+
+        // 1b. Merge CustomFolders (by id, keep newer updatedAt) & DuplicatePlatformChoices
+        val foldersArr = root.optJSONArray("customFolders")
+        val choicesObj = root.optJSONObject("duplicatePlatformChoices")
+        val tombstonesObj = root.optJSONObject("deletedCustomFolders")
+        if (foldersArr != null || choicesObj != null || tombstonesObj != null) {
+            store.updateConfig { cfg ->
+                // Guard against far-future clock skew from remote devices (> now + 10 min).
+                val maxAllowedTs = System.currentTimeMillis() + 10 * 60 * 1000L
+                val tombstones = LinkedHashMap<String, Long>()
+                cfg.deletedCustomFolders.forEach { (k, v) ->
+                    if (k.isNotBlank() && v > 0L) tombstones[k] = minOf(v, maxAllowedTs)
+                }
+                if (tombstonesObj != null) {
+                    val keys = tombstonesObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val ts = tombstonesObj.optLong(k, 0L)
+                        if (k.isNotBlank() && ts > 0L) {
+                            tombstones[k] = maxOf(tombstones[k] ?: 0L, minOf(ts, maxAllowedTs))
+                        }
+                    }
+                }
+                val folders = if (foldersArr != null) {
+                    val byId = LinkedHashMap<String, CustomFolder>()
+                    cfg.customFolders.forEach { f ->
+                        if (f.id.isNotBlank()) {
+                            byId[f.id] = if (f.updatedAt > maxAllowedTs) f.copy(updatedAt = maxAllowedTs) else f
+                        }
+                    }
+                    for (i in 0 until foldersArr.length()) {
+                        val fo = foldersArr.optJSONObject(i) ?: continue
+                        val rawIncoming = CustomFolder.fromJson(fo)
+                        val incoming = if (rawIncoming.updatedAt > maxAllowedTs) {
+                            rawIncoming.copy(updatedAt = maxAllowedTs)
+                        } else rawIncoming
+                        if (incoming.id.isBlank()) continue
+                        val cur = byId[incoming.id]
+                        if (cur == null || incoming.updatedAt > cur.updatedAt) {
+                            byId[incoming.id] = incoming
+                        } else if (incoming.updatedAt == cur.updatedAt) {
+                            // Same timestamp: union itemIds cleanly instead of dropping either side's items.
+                            val unionIds = LinkedHashSet(cur.itemIds)
+                            unionIds.addAll(incoming.itemIds)
+                            byId[incoming.id] = cur.copy(
+                                name = cur.name.ifBlank { incoming.name },
+                                itemIds = unionIds.toList(),
+                                updatedAt = cur.updatedAt
+                            )
+                        }
+                    }
+                    byId.values.filter { f ->
+                        val deletedAt = tombstones[f.id]
+                        deletedAt == null || deletedAt < f.updatedAt
+                    }
+                } else cfg.customFolders
+                val choices = if (choicesObj != null) {
+                    val merged = LinkedHashMap(cfg.duplicatePlatformChoices)
+                    val keys = choicesObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = choicesObj.optString(k, "").trim()
+                        if (k.isNotBlank() && v.isNotBlank()) merged[k] = v
+                    }
+                    merged
+                } else cfg.duplicatePlatformChoices
+                cfg.copy(
+                    customFolders = folders,
+                    duplicatePlatformChoices = choices,
+                    deletedCustomFolders = tombstones
+                )
+            }
         }
 
         // 2. Smart merge library

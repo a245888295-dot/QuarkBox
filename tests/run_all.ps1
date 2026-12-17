@@ -18,6 +18,7 @@ $suites = @(
     'test_community_bugfixes.ps1',
     'test_collections_and_subs.ps1',
     'test_cross_cloud_merge.ps1',
+    'test_baidu_dedup_folders.ps1',
     'test_update_service.ps1',
     'test_folder_scrape.ps1',
     'test_community_residuals.ps1'

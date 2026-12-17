@@ -11,6 +11,7 @@ namespace QuarkBoxNative
     {
         private readonly object _lock = new object();
         public readonly object LibraryLock = new object();
+        public object ConfigLock { get { return _lock; } }
         private readonly JavaScriptSerializer _json;
 
         public string BaseDir { get; private set; }
@@ -308,12 +309,21 @@ namespace QuarkBoxNative
 
         private void LoadConfig()
         {
+            lock (_lock)
+            {
+                LoadConfigCore();
+            }
+        }
+
+        private void LoadConfigCore()
+        {
             var d = ReadJsonDict(Path.Combine(DataDir, "config.json"));
             if (d == null) return;
 
             var cfg = new AppConfig();
             cfg.Cookies = JsonHelper.Str(d, "cookies");
             cfg.Cookies115 = JsonHelper.Str(d, "cookies115");
+            cfg.CookiesBaidu = JsonHelper.Str(d, "cookiesBaidu");
             cfg.LastScanAt = JsonHelper.Long(d, "lastScanAt");
             cfg.PreferOriginalStream = JsonHelper.Bool(d, "preferOriginalStream", false);
             cfg.TmdbApiKey = JsonHelper.Str(d, "tmdbApiKey");
@@ -325,6 +335,16 @@ namespace QuarkBoxNative
             cfg.ExternalPlayerPath = JsonHelper.Str(d, "externalPlayerPath");
             cfg.AutoCloudSync = JsonHelper.Bool(d, "autoCloudSync", true);
             cfg.LastCloudSyncAt = JsonHelper.Long(d, "lastCloudSyncAt");
+
+            var delFolders = JsonHelper.Dict(d, "deletedCustomFolders");
+            if (delFolders != null)
+            {
+                foreach (var kv in delFolders)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key))
+                        cfg.DeletedCustomFolders[kv.Key] = kv.Value == null ? 0 : JsonHelper.Long(delFolders, kv.Key);
+                }
+            }
 
             var settingsDict = JsonHelper.Dict(d, "settings");
             if (settingsDict != null && settingsDict.ContainsKey("autoMatch"))
@@ -388,6 +408,55 @@ namespace QuarkBoxNative
                 };
             }
 
+            var uBd = JsonHelper.Dict(d, "userBaidu");
+            if (uBd != null)
+            {
+                cfg.UserBaidu = new QuarkUser
+                {
+                    Nickname = JsonHelper.Str(uBd, "nickname", "百度用户"),
+                    Avatar = JsonHelper.Str(uBd, "avatar"),
+                    Mobile = JsonHelper.Str(uBd, "mobile"),
+                    MemberType = JsonHelper.Str(uBd, "memberType")
+                };
+            }
+
+            var mBd = JsonHelper.Dict(d, "memberBaidu");
+            if (mBd != null)
+            {
+                cfg.MemberBaidu = new QuarkMember
+                {
+                    MemberType = JsonHelper.Str(mBd, "memberType"),
+                    TotalCapacity = JsonHelper.Long(mBd, "totalCapacity"),
+                    UseCapacity = JsonHelper.Long(mBd, "useCapacity")
+                };
+            }
+
+            var dupChoices = JsonHelper.Dict(d, "duplicatePlatformChoices");
+            if (dupChoices != null)
+            {
+                foreach (var kv in dupChoices)
+                {
+                    string val = kv.Value == null ? "" : Convert.ToString(kv.Value);
+                    if (!string.IsNullOrEmpty(kv.Key) && !string.IsNullOrEmpty(val))
+                        cfg.DuplicatePlatformChoices[kv.Key] = val;
+                }
+            }
+
+            foreach (var o in JsonHelper.List(d, "customFolders"))
+            {
+                var fd = o as Dictionary<string, object>;
+                if (fd == null) continue;
+                var folder = new CustomFolder
+                {
+                    Id = JsonHelper.Str(fd, "id"),
+                    Name = JsonHelper.Str(fd, "name"),
+                    ItemIds = JsonHelper.StrList(fd, "itemIds"),
+                    CreatedAt = JsonHelper.Long(fd, "createdAt"),
+                    UpdatedAt = JsonHelper.Long(fd, "updatedAt")
+                };
+                if (!string.IsNullOrEmpty(folder.Id)) cfg.CustomFolders.Add(folder);
+            }
+
             foreach (var o in JsonHelper.List(d, "scanRoots"))
             {
                 var rd = o as Dictionary<string, object>;
@@ -406,6 +475,14 @@ namespace QuarkBoxNative
 
         public void SaveConfig()
         {
+            lock (_lock)
+            {
+                SaveConfigCore();
+            }
+        }
+
+        private void SaveConfigCore()
+        {
             var roots = new List<Dictionary<string, object>>();
             foreach (var r in Config.ScanRoots)
             {
@@ -422,6 +499,7 @@ namespace QuarkBoxNative
             {
                 { "cookies", Config.Cookies ?? "" },
                 { "cookies115", Config.Cookies115 ?? "" },
+                { "cookiesBaidu", Config.CookiesBaidu ?? "" },
                 { "scanRoots", roots },
                 { "autoMatch", Config.AutoMatch },
                 { "preferOriginalStream", Config.PreferOriginalStream },
@@ -473,6 +551,63 @@ namespace QuarkBoxNative
                     { "useCapacity", Config.Member115.UseCapacity }
                 };
             }
+            if (Config.UserBaidu != null)
+            {
+                payload["userBaidu"] = new Dictionary<string, object>
+                {
+                    { "nickname", Config.UserBaidu.Nickname ?? "" },
+                    { "avatar", Config.UserBaidu.Avatar ?? "" },
+                    { "mobile", Config.UserBaidu.Mobile ?? "" },
+                    { "memberType", Config.UserBaidu.MemberType ?? "" }
+                };
+            }
+            if (Config.MemberBaidu != null)
+            {
+                payload["memberBaidu"] = new Dictionary<string, object>
+                {
+                    { "memberType", Config.MemberBaidu.MemberType ?? "" },
+                    { "totalCapacity", Config.MemberBaidu.TotalCapacity },
+                    { "useCapacity", Config.MemberBaidu.UseCapacity }
+                };
+            }
+
+            var dupOut = new Dictionary<string, object>();
+            if (Config.DuplicatePlatformChoices != null)
+            {
+                foreach (var kv in Config.DuplicatePlatformChoices)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key)) dupOut[kv.Key] = kv.Value ?? "";
+                }
+            }
+            payload["duplicatePlatformChoices"] = dupOut;
+
+            var foldersOut = new List<Dictionary<string, object>>();
+            if (Config.CustomFolders != null)
+            {
+                foreach (var f in Config.CustomFolders)
+                {
+                    if (f == null) continue;
+                    foldersOut.Add(new Dictionary<string, object>
+                    {
+                        { "id", f.Id ?? "" },
+                        { "name", f.Name ?? "" },
+                        { "itemIds", f.ItemIds ?? new List<string>() },
+                        { "createdAt", f.CreatedAt },
+                        { "updatedAt", f.UpdatedAt }
+                    });
+                }
+            }
+            payload["customFolders"] = foldersOut;
+
+            var deletedOut = new Dictionary<string, object>();
+            if (Config.DeletedCustomFolders != null)
+            {
+                foreach (var kv in Config.DeletedCustomFolders)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key)) deletedOut[kv.Key] = kv.Value;
+                }
+            }
+            payload["deletedCustomFolders"] = deletedOut;
 
             WriteJsonAtomic(Path.Combine(DataDir, "config.json"), payload);
         }
@@ -713,7 +848,8 @@ namespace QuarkBoxNative
         {
             if (string.IsNullOrEmpty(itemId)) return false;
             int removed = 0;
-            lock (_lock)
+            bool foldersChanged = false;
+            lock (LibraryLock)
             {
                 for (int i = Library.Count - 1; i >= 0; i--)
                 {
@@ -726,12 +862,30 @@ namespace QuarkBoxNative
                 if (removed > 0)
                 {
                     Progress.Remove(itemId);
+                    if (Config != null && Config.CustomFolders != null)
+                    {
+                        long now = JsonHelper.NowMs();
+                        foreach (var f in Config.CustomFolders)
+                        {
+                            if (f == null || f.ItemIds == null) continue;
+                            int pruned = f.ItemIds.RemoveAll(delegate(string x)
+                            {
+                                return string.Equals(x, itemId, StringComparison.OrdinalIgnoreCase);
+                            });
+                            if (pruned > 0)
+                            {
+                                f.UpdatedAt = now;
+                                foldersChanged = true;
+                            }
+                        }
+                    }
                 }
             }
             if (removed > 0)
             {
                 SaveLibrary();
                 SaveProgressSnapshot();
+                if (foldersChanged) SaveConfig();
             }
             return removed > 0;
         }

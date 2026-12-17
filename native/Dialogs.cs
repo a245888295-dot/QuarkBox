@@ -8,6 +8,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using Microsoft.Win32;
 
 namespace QuarkBoxNative
@@ -71,8 +72,10 @@ namespace QuarkBoxNative
         public static string ShowCookieDialog(Window owner, string provider = "quark")
         {
             bool is115 = string.Equals(provider, "115", StringComparison.OrdinalIgnoreCase);
+            bool isBaidu = string.Equals(provider, "baidu", StringComparison.OrdinalIgnoreCase);
+            string dlgTitle = is115 ? "使用 Cookie 登录 115 网盘" : (isBaidu ? "使用 Cookie 登录百度网盘" : "使用 Cookie 登录夸克网盘");
             string result = null;
-            var win = CreateBaseDialog(owner, is115 ? "使用 Cookie 登录 115 网盘" : "使用 Cookie 登录", 560, 340);
+            var win = CreateBaseDialog(owner, dlgTitle, 560, 340);
 
             var root = new Grid { Margin = new Thickness(24) };
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -80,7 +83,7 @@ namespace QuarkBoxNative
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            var title = new TextBlock { Text = is115 ? "使用 Cookie 登录 115 网盘" : "使用 Cookie 登录夸克网盘", FontSize = 18, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(0, 0, 0, 6) };
+            var title = new TextBlock { Text = dlgTitle, FontSize = 18, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(0, 0, 0, 6) };
             Grid.SetRow(title, 0);
             root.Children.Add(title);
 
@@ -88,7 +91,9 @@ namespace QuarkBoxNative
             {
                 Text = is115
                     ? "在浏览器登录 115.com，按 F12 复制请求头里的完整 Cookie（需包含 UID、CID、SEID），粘贴至下方："
-                    : "在浏览器登录 pan.quark.cn，按 F12 复制请求头里的完整 Cookie（需包含 __puus），粘贴至下方：",
+                    : (isBaidu
+                        ? "在浏览器登录 pan.baidu.com，按 F12 复制请求头里的完整 Cookie（需包含 BDUSS、STOKEN），粘贴至下方："
+                        : "在浏览器登录 pan.quark.cn，按 F12 复制请求头里的完整 Cookie（需包含 __puus），粘贴至下方："),
                 FontSize = 12.5,
                 Foreground = CinemaTheme.MutedBrush,
                 TextWrapping = TextWrapping.Wrap,
@@ -141,7 +146,7 @@ namespace QuarkBoxNative
         public static bool Show115QrLoginDialog(Window owner, Netdisk115Client net115)
         {
             bool loggedIn = false;
-            var win = CreateBaseDialog(owner, "扫码连接 115 网盘", 420, 480);
+            var win = CreateBaseDialog(owner, "扫码连接 115 网盘", 420, 540);
             var stack = new StackPanel { Margin = new Thickness(26), HorizontalAlignment = HorizontalAlignment.Center };
 
             stack.Children.Add(new TextBlock
@@ -182,6 +187,8 @@ namespace QuarkBoxNative
                 FontSize = 13,
                 Foreground = CinemaTheme.Accent2Brush,
                 HorizontalAlignment = HorizontalAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center,
                 Margin = new Thickness(0, 14, 0, 14)
             };
             stack.Children.Add(statusTb);
@@ -197,29 +204,37 @@ namespace QuarkBoxNative
             Qr115SessionInfo sess = null;
             bool disposed = false;
             bool polling = false;
+            bool qrDead = false;
+            int qrLoadGen = 0;
             var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1800) };
 
             Action loadQr = async delegate
             {
+                int gen = ++qrLoadGen;
                 timer.Stop();
+                qrDead = false;
+                statusTb.Foreground = CinemaTheme.Accent2Brush;
                 statusTb.Text = "正在获取 115 二维码…";
                 try
                 {
-                    sess = await net115.StartQrLoginAsync();
-                    if (disposed) return;
+                    var newSess = await net115.StartQrLoginAsync();
+                    if (disposed || gen != qrLoadGen) return;
+                    sess = newSess;
                     qrImg.Source = QrCodeEncoder.RenderToBitmap(sess.QrUrl, 6, 2);
                     statusTb.Text = "等待手机 115 App 扫码确认…";
                     timer.Start();
                 }
                 catch (Exception ex)
                 {
-                    if (!disposed) statusTb.Text = "获取失败：" + ex.Message;
+                    if (disposed || gen != qrLoadGen) return;
+                    qrDead = true;
+                    statusTb.Text = "获取失败：" + ex.Message;
                 }
             };
 
             timer.Tick += async delegate
             {
-                if (polling || disposed || sess == null) return;
+                if (polling || disposed || sess == null || qrDead) return;
                 polling = true;
                 try
                 {
@@ -228,6 +243,7 @@ namespace QuarkBoxNative
                     if (res.Status == "success")
                     {
                         timer.Stop();
+                        qrDead = true;
                         loggedIn = true;
                         statusTb.Foreground = CinemaTheme.GreenBrush;
                         statusTb.Text = "✓ 115 登录成功";
@@ -237,6 +253,7 @@ namespace QuarkBoxNative
                     else if (res.Status == "expired" || res.Status == "failed")
                     {
                         timer.Stop();
+                        qrDead = true;
                         statusTb.Text = res.Message;
                     }
                     else
@@ -253,7 +270,7 @@ namespace QuarkBoxNative
             {
                 timer.Stop();
                 string ck = ShowCookieDialog(win, "115");
-                if (string.IsNullOrWhiteSpace(ck)) { if (sess != null) timer.Start(); return; }
+                if (string.IsNullOrWhiteSpace(ck)) { if (sess != null && !qrDead && !disposed) timer.Start(); return; }
                 statusTb.Text = "正在校验 115 Cookie…";
                 net115.SetCookie(ck, true);
                 try
@@ -266,6 +283,7 @@ namespace QuarkBoxNative
                 {
                     net115.ClearAuth();
                     statusTb.Text = "校验失败：" + ex.Message;
+                    if (sess != null && !qrDead && !disposed) timer.Start();
                 }
             };
 
@@ -276,14 +294,18 @@ namespace QuarkBoxNative
             return loggedIn;
         }
 
-        public static ScanRoot ShowFolderPicker(Window owner, QuarkClient quark, Netdisk115Client net115 = null, string provider = "quark")
+        public static ScanRoot ShowFolderPicker(Window owner, QuarkClient quark, Netdisk115Client net115 = null, string provider = "quark", BaiduClient baidu = null)
         {
             bool is115 = string.Equals(provider, "115", StringComparison.OrdinalIgnoreCase) && net115 != null;
-            string provCode = is115 ? "115" : "quark";
+            bool isBaidu = string.Equals(provider, "baidu", StringComparison.OrdinalIgnoreCase) && baidu != null;
+            string provCode = is115 ? "115" : (isBaidu ? "baidu" : "quark");
+            string rootFid = isBaidu ? "/" : "0";
+            string rootName = is115 ? "115 根目录" : (isBaidu ? "百度根目录" : "全部文件");
+            string allName = is115 ? "115 全部文件" : (isBaidu ? "百度全部文件" : "全部文件");
             ScanRoot picked = null;
-            var win = CreateBaseDialog(owner, is115 ? "选择 115 网盘影视目录" : "选择夸克网盘影视目录", 600, 520);
+            var win = CreateBaseDialog(owner, is115 ? "选择 115 网盘影视目录" : (isBaidu ? "选择百度网盘影视目录" : "选择夸克网盘影视目录"), 600, 520);
 
-            var stack = new List<ScanRoot> { new ScanRoot { Provider = provCode, Fid = "0", Name = is115 ? "115 根目录" : "全部文件", Path = "/" } };
+            var stack = new List<ScanRoot> { new ScanRoot { Provider = provCode, Fid = rootFid, Name = rootName, Path = "/" } };
 
             var root = new Grid { Margin = new Thickness(24) };
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -296,11 +318,11 @@ namespace QuarkBoxNative
             Grid.SetRow(title, 0);
             root.Children.Add(title);
 
-            var desc = new TextBlock { Text = "双击或点击进入子目录，选定后将递归扫描其中所有电影与剧集。", FontSize = 12.5, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 4, 0, 12) };
+            var desc = new TextBlock { Text = "点击进入子目录，选定后将递归扫描其中所有电影与剧集。", FontSize = 12.5, Foreground = CinemaTheme.MutedBrush, Margin = new Thickness(0, 4, 0, 12) };
             Grid.SetRow(desc, 1);
             root.Children.Add(desc);
 
-            var crumbBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
+            var crumbBar = new WrapPanel();
             var crumbBorder = new Border
             {
                 CornerRadius = new CornerRadius(10),
@@ -327,9 +349,11 @@ namespace QuarkBoxNative
             Grid.SetRow(listBorder, 3);
             root.Children.Add(listBorder);
 
+            int dirLoadGen = 0;
             Action loadDir = null;
             loadDir = async delegate
             {
+                int gen = ++dirLoadGen;
                 crumbBar.Children.Clear();
                 for (int i = 0; i < stack.Count; i++)
                 {
@@ -375,7 +399,11 @@ namespace QuarkBoxNative
                 try
                 {
                     var cur = stack[stack.Count - 1];
-                    var entries = is115 ? await net115.ListDirAsync(cur.Fid) : await quark.ListDirAsync(cur.Fid);
+                    List<QuarkFileEntry> entries;
+                    if (is115) entries = await net115.ListDirAsync(cur.Fid);
+                    else if (isBaidu) entries = await baidu.ListDirAsync(cur.Fid);
+                    else entries = await quark.ListDirAsync(cur.Fid);
+                    if (gen != dirLoadGen) return;
                     var dirs = entries.FindAll(delegate(QuarkFileEntry e) { return e.IsDir; });
                     listPanel.Children.Clear();
                     if (dirs.Count == 0)
@@ -425,6 +453,7 @@ namespace QuarkBoxNative
                         btn.MouseLeave += delegate { btn.Background = Brushes.Transparent; };
                         btn.Click += delegate
                         {
+                            if (stack.Count > 0 && stack[stack.Count - 1].Fid == ld.Fid) return;
                             string basePath = cur.Path == "/" ? "" : cur.Path;
                             stack.Add(new ScanRoot { Provider = provCode, Fid = ld.Fid, Name = ld.Name, Path = basePath + "/" + ld.Name });
                             loadDir();
@@ -434,6 +463,7 @@ namespace QuarkBoxNative
                 }
                 catch (Exception ex)
                 {
+                    if (gen != dirLoadGen) return;
                     listPanel.Children.Clear();
                     listPanel.Children.Add(new TextBlock
                     {
@@ -452,7 +482,7 @@ namespace QuarkBoxNative
             scanAllBtn.HorizontalAlignment = HorizontalAlignment.Left;
             scanAllBtn.Click += delegate
             {
-                picked = new ScanRoot { Provider = provCode, Fid = "0", Name = is115 ? "115 全部文件" : "全部文件", Path = "/" };
+                picked = new ScanRoot { Provider = provCode, Fid = rootFid, Name = allName, Path = "/" };
                 win.Close();
             };
             foot.Children.Add(scanAllBtn);
@@ -482,7 +512,11 @@ namespace QuarkBoxNative
         public static ManualEditResult ShowManualEditDialog(Window owner, MediaItem item, AppStore store, MetadataService meta)
         {
             ManualEditResult result = null;
-            var win = CreateBaseDialog(owner, "编辑片名 / 手动识别海报与简介", 740, 720);
+            double maxH = (owner != null && owner.ActualHeight > 220) ? Math.Min(680, owner.ActualHeight - 40) : 680;
+            var win = CreateBaseDialog(owner, "编辑片名 / 手动识别海报与简介", 740, maxH);
+            win.ResizeMode = ResizeMode.CanResizeWithGrip;
+            win.MinWidth = 620;
+            win.MinHeight = 520;
 
             var root = new Grid { Margin = new Thickness(24) };
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -585,8 +619,8 @@ namespace QuarkBoxNative
             string customCoverPath = "";
             var customBox = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
 
-            var catRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
-            catRow.Children.Add(new TextBlock { Text = "分类：", FontSize = 12.5, Foreground = CinemaTheme.MutedBrush, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) });
+            var catRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+            catRow.Children.Add(new TextBlock { Text = "分类：", FontSize = 12.5, Foreground = CinemaTheme.MutedBrush, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 6) });
             var catBtns = new Dictionary<string, Button>();
             string[][] catPairs = { new[] { "movie", "电影" }, new[] { "tv", "剧集" }, new[] { "anime", "动漫" }, new[] { "documentary", "纪录片" }, new[] { "variety", "综艺" } };
             Action syncCatBtns = delegate
@@ -602,7 +636,7 @@ namespace QuarkBoxNative
             {
                 string ck = cp[0], cl = cp[1];
                 var cb = CinemaTheme.CreateGlassButton(cl, null, 30, 12);
-                cb.Margin = new Thickness(0, 0, 6, 0);
+                cb.Margin = new Thickness(0, 0, 6, 6);
                 cb.Click += delegate { chosenCat = ck; syncCatBtns(); };
                 catBtns[ck] = cb;
                 catRow.Children.Add(cb);
@@ -610,8 +644,8 @@ namespace QuarkBoxNative
             syncCatBtns();
 
             var importPosterBtn = CinemaTheme.CreateGlassButton("导入本地海报图片", null, 30, 12);
-            importPosterBtn.Margin = new Thickness(8, 0, 0, 0);
-            var posterStatus = new TextBlock { Text = "", FontSize = 11.5, Foreground = CinemaTheme.Accent2Brush, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+            importPosterBtn.Margin = new Thickness(4, 0, 0, 6);
+            var posterStatus = new TextBlock { Text = "", FontSize = 11.5, Foreground = CinemaTheme.Accent2Brush, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 6) };
             importPosterBtn.Click += delegate
             {
                 var ofd = new OpenFileDialog
@@ -724,7 +758,7 @@ namespace QuarkBoxNative
                     resultsPanel.Children.Clear();
                     if (list.Count == 0)
                     {
-                        resultsPanel.Children.Add(new TextBlock { Text = "没有找到匹配影片，可直接点「仅保存本地片名」或简化关键词再试。", Foreground = CinemaTheme.Muted2Brush, Margin = new Thickness(8, 24, 0, 0) });
+                        resultsPanel.Children.Add(new TextBlock { Text = "没有找到匹配影片，可直接点「保存本地设置并锁定」或简化关键词再试。", Foreground = CinemaTheme.Muted2Brush, Margin = new Thickness(8, 24, 0, 0) });
                         return;
                     }
                     foreach (var r in list)
@@ -813,10 +847,20 @@ namespace QuarkBoxNative
         public static void ShowFileInfoDialog(Window owner, MediaItem item, MediaFile file, Action onPlay, Action onPlayExternal)
         {
             if (item == null || file == null) return;
-            var win = CreateBaseDialog(owner, "视频文件详情", 560, 340);
-            var root = new StackPanel { Margin = new Thickness(24) };
+            var win = CreateBaseDialog(owner, "视频文件详情", 560, 360);
+            win.ResizeMode = ResizeMode.CanResizeWithGrip;
+            win.MinWidth = 480;
+            win.MinHeight = 320;
+            var root = new Grid { Margin = new Thickness(24) };
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            root.Children.Add(new TextBlock { Text = "完整文件名与云端路径", FontSize = 17, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(0, 0, 0, 12) });
+            var headTb = new TextBlock { Text = "完整文件名与云端路径", FontSize = 17, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(0, 0, 0, 12) };
+            Grid.SetRow(headTb, 0);
+            root.Children.Add(headTb);
+
+            var body = new StackPanel();
             var nameBox = new TextBox
             {
                 Text = file.Name ?? "",
@@ -831,25 +875,30 @@ namespace QuarkBoxNative
                 Margin = new Thickness(0, 0, 0, 10)
             };
             InputMethod.SetIsInputMethodEnabled(nameBox, false);
-            root.Children.Add(nameBox);
+            body.Children.Add(nameBox);
 
             string p = !string.IsNullOrEmpty(file.Path) ? file.Path : (item.SourcePath ?? "/");
-            root.Children.Add(new TextBlock { Text = "网盘路径：" + p, FontSize = 12.5, Foreground = CinemaTheme.MutedBrush, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6) });
-            string prov = string.Equals(file.Provider, "115", StringComparison.OrdinalIgnoreCase) ? "115 网盘" : "夸克网盘";
+            body.Children.Add(new TextBlock { Text = "网盘路径：" + p, FontSize = 12.5, Foreground = CinemaTheme.MutedBrush, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6) });
+            string prov = "夸克网盘";
+            if (string.Equals(file.Provider, "115", StringComparison.OrdinalIgnoreCase)) prov = "115网盘";
+            else if (string.Equals(file.Provider, "baidu", StringComparison.OrdinalIgnoreCase)) prov = "百度网盘";
             string qLbl = file.Quality != null ? (file.Quality.Label ?? "") : "";
-            root.Children.Add(new TextBlock
+            body.Children.Add(new TextBlock
             {
                 Text = "规格：" + prov + " · " + (file.Ext ?? "").ToUpperInvariant() + " · " + JsonHelper.FormatBytes(file.Size) + (string.IsNullOrEmpty(qLbl) ? "" : (" · " + qLbl)),
                 FontSize = 12.5,
-                Foreground = CinemaTheme.Muted2Brush,
-                Margin = new Thickness(0, 0, 0, 20)
+                Foreground = CinemaTheme.Muted2Brush
             });
 
-            var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            var bodyScroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = body };
+            Grid.SetRow(bodyScroll, 1);
+            root.Children.Add(bodyScroll);
+
+            var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
             var copyBtn = CinemaTheme.CreateGlassButton("复制文件名", null, 36, 13);
             copyBtn.Click += delegate
             {
-                try { Clipboard.SetText(file.Name ?? ""); copyBtn.Content = "已复制 ✓"; } catch { }
+                try { Clipboard.SetText(file.Name ?? ""); CinemaTheme.SetButtonLabel(copyBtn, "已复制 ✓"); } catch { }
             };
             btns.Children.Add(copyBtn);
 
@@ -869,6 +918,7 @@ namespace QuarkBoxNative
                 btns.Children.Add(playBtn);
             }
 
+            Grid.SetRow(btns, 2);
             root.Children.Add(btns);
             win.Content = root;
             win.ShowDialog();
@@ -955,7 +1005,7 @@ namespace QuarkBoxNative
             var copyBtn = CinemaTheme.CreateIvoryButton("复制同步地址", "check", 38, 13.5);
             copyBtn.Click += delegate
             {
-                try { Clipboard.SetText(server.SyncUrl); copyBtn.Content = "已复制同步地址 ✓"; } catch { }
+                try { Clipboard.SetText(server.SyncUrl); CinemaTheme.SetButtonLabel(copyBtn, "已复制同步地址 ✓"); } catch { }
             };
             var closeBtn = CinemaTheme.CreateGlassButton("关闭服务", "close", 38, 13.5);
             closeBtn.Margin = new Thickness(12, 0, 0, 0);
@@ -1311,6 +1361,524 @@ namespace QuarkBoxNative
             win.Content = root;
             win.ShowDialog();
             return updateStarted;
+        }
+
+        /* ==================== Baidu QR Login ==================== */
+
+        private static BitmapImage DecodeImageBytes(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0) return null;
+            try
+            {
+                var bmp = new BitmapImage();
+                using (var ms = new MemoryStream(bytes))
+                {
+                    bmp.BeginInit();
+                    bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.StreamSource = ms;
+                    bmp.EndInit();
+                    bmp.Freeze();
+                }
+                return bmp;
+            }
+            catch { return null; }
+        }
+
+        public static bool ShowBaiduQrLoginDialog(Window owner, BaiduClient baidu)
+        {
+            bool loggedIn = false;
+            var win = CreateBaseDialog(owner, "扫码连接百度网盘", 420, 540);
+            var stack = new StackPanel { Margin = new Thickness(26), HorizontalAlignment = HorizontalAlignment.Center };
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = "百度网盘扫码登录",
+                FontSize = 19,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.TextBrush,
+                HorizontalAlignment = HorizontalAlignment.Center
+            });
+            stack.Children.Add(new TextBlock
+            {
+                Text = "使用百度 App / 百度网盘 App 扫码确认，可与夸克 / 115 同时挂载",
+                FontSize = 12.5,
+                Foreground = CinemaTheme.MutedBrush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 6, 0, 18),
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center
+            });
+
+            var qrFrame = new Border
+            {
+                Width = 220,
+                Height = 220,
+                CornerRadius = new CornerRadius(16),
+                Background = Brushes.White,
+                BorderBrush = CinemaTheme.AccentBorderBrush,
+                BorderThickness = new Thickness(1.5),
+                Padding = new Thickness(10)
+            };
+            var qrImg = new Image { Stretch = Stretch.Uniform };
+            RenderOptions.SetBitmapScalingMode(qrImg, BitmapScalingMode.NearestNeighbor);
+            qrFrame.Child = qrImg;
+            stack.Children.Add(qrFrame);
+
+            var statusTb = new TextBlock
+            {
+                Text = "正在获取百度二维码…",
+                FontSize = 13,
+                Foreground = CinemaTheme.Accent2Brush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 14, 0, 14),
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center
+            };
+            stack.Children.Add(statusTb);
+
+            var btnRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+            var refreshBtn = CinemaTheme.CreateGlassButton("刷新二维码", "refresh", 36, 12.5);
+            var cookieBtn = CinemaTheme.CreateGlassButton("切换为手动粘贴 Cookie", null, 36, 12.5);
+            cookieBtn.Margin = new Thickness(10, 0, 0, 0);
+            btnRow.Children.Add(refreshBtn);
+            btnRow.Children.Add(cookieBtn);
+            stack.Children.Add(btnRow);
+
+            QrBaiduSessionInfo sess = null;
+            bool disposed = false;
+            bool polling = false;
+            bool qrDead = false;
+            int qrLoadGen = 0;
+            var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2000) };
+
+            Action loadQr = async delegate
+            {
+                int gen = ++qrLoadGen;
+                timer.Stop();
+                qrDead = false;
+                statusTb.Foreground = CinemaTheme.Accent2Brush;
+                statusTb.Text = "正在获取百度二维码…";
+                try
+                {
+                    var newSess = await baidu.StartQrLoginAsync();
+                    if (disposed || gen != qrLoadGen) return;
+                    sess = newSess;
+                    byte[] qrBytes = null;
+                    try { qrBytes = await baidu.FetchQrImageBytesAsync(sess.QrImageUrl); } catch { }
+                    if (disposed || gen != qrLoadGen) return;
+                    var bmp = DecodeImageBytes(qrBytes);
+                    qrImg.Source = bmp != null ? (ImageSource)bmp : QrCodeEncoder.RenderToBitmap(sess.QrUrl, 6, 2);
+                    statusTb.Text = "请使用百度 App / 百度网盘 App 扫码登录";
+                    timer.Start();
+                }
+                catch (Exception ex)
+                {
+                    if (disposed || gen != qrLoadGen) return;
+                    qrDead = true;
+                    if (!disposed) statusTb.Text = "获取失败：" + ex.Message;
+                }
+            };
+
+            timer.Tick += async delegate
+            {
+                if (polling || disposed || sess == null || qrDead) return;
+                if (sess.ExpiresAt > 0 && JsonHelper.NowMs() >= sess.ExpiresAt)
+                {
+                    timer.Stop();
+                    qrDead = true;
+                    statusTb.Foreground = CinemaTheme.DangerBrush;
+                    statusTb.Text = "二维码已过期，请点击刷新";
+                    return;
+                }
+                polling = true;
+                try
+                {
+                    string st = await baidu.PollQrLoginAsync(sess);
+                    if (disposed) return;
+                    if (st == "confirmed")
+                    {
+                        timer.Stop();
+                        qrDead = true;
+                        loggedIn = true;
+                        statusTb.Foreground = CinemaTheme.GreenBrush;
+                        statusTb.Text = "✓ 百度网盘登录成功";
+                        await Task.Delay(350);
+                        win.Close();
+                    }
+                    else if (st == "scanned")
+                    {
+                        statusTb.Foreground = CinemaTheme.AccentBrush;
+                        statusTb.Text = "已扫码，请在手机确认";
+                    }
+                    else if (st == "canceled")
+                    {
+                        timer.Stop();
+                        qrDead = true;
+                        statusTb.Foreground = CinemaTheme.DangerBrush;
+                        statusTb.Text = "已取消登录，请刷新二维码";
+                    }
+                    else if (st == "failed")
+                    {
+                        timer.Stop();
+                        qrDead = true;
+                        statusTb.Foreground = CinemaTheme.DangerBrush;
+                        statusTb.Text = "登录校验失败，请点击刷新二维码重试";
+                    }
+                    else
+                    {
+                        statusTb.Text = "请使用百度 App / 百度网盘 App 扫码登录";
+                    }
+                }
+                catch { }
+                finally { polling = false; }
+            };
+
+            refreshBtn.Click += delegate { loadQr(); };
+            cookieBtn.Click += async delegate
+            {
+                timer.Stop();
+                string ck = ShowCookieDialog(win, "baidu");
+                if (string.IsNullOrWhiteSpace(ck)) { if (sess != null && !qrDead && !disposed) timer.Start(); return; }
+                statusTb.Foreground = CinemaTheme.Accent2Brush;
+                statusTb.Text = "正在校验百度 Cookie…";
+                baidu.SetCookie(ck, true);
+                try
+                {
+                    await baidu.ValidateAndSaveAsync();
+                    loggedIn = true;
+                    win.Close();
+                }
+                catch (Exception ex)
+                {
+                    baidu.ClearAuth();
+                    statusTb.Foreground = CinemaTheme.DangerBrush;
+                    statusTb.Text = "校验失败：" + ex.Message;
+                    if (sess != null && !qrDead && !disposed) timer.Start();
+                }
+            };
+
+            win.Closed += delegate { disposed = true; timer.Stop(); };
+            win.Content = stack;
+            win.Loaded += delegate { loadQr(); };
+            win.ShowDialog();
+            return loggedIn;
+        }
+
+        /* ==================== Cross-Cloud Duplicate Resolution ==================== */
+
+        private static string DuplicateProvLabel(string prov)
+        {
+            if (string.Equals(prov, "115", StringComparison.OrdinalIgnoreCase)) return "115";
+            if (string.Equals(prov, "baidu", StringComparison.OrdinalIgnoreCase)) return "百度";
+            return "夸克";
+        }
+
+        public static Tuple<Dictionary<string, string>, bool> ShowDuplicatePlatformDialog(
+            Window owner, List<DuplicateConflict> conflicts, AppStore store)
+        {
+            if (conflicts == null || conflicts.Count == 0) return null;
+            Dictionary<string, string> result = null;
+            bool remember = true;
+
+            double h = Math.Min(760, Math.Max(430, 310 + conflicts.Count * 104));
+            var win = CreateBaseDialog(owner, "跨网盘重复影片处理", 720, h);
+            win.ResizeMode = ResizeMode.CanResizeWithGrip;
+            win.MinWidth = 640;
+            win.MinHeight = 400;
+
+            var root = new Grid { Margin = new Thickness(24) };
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var title = new TextBlock
+            {
+                Text = "发现 " + conflicts.Count + " 部影片在多个网盘重复存在",
+                FontSize = 18,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.TextBrush,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            Grid.SetRow(title, 0);
+            root.Children.Add(title);
+
+            var desc = new TextBlock
+            {
+                Text = "请选择每部影片要保留的网盘来源，确认后将仅保留所选网盘的片源，去除其余重复文件。",
+                FontSize = 12.5,
+                Foreground = CinemaTheme.MutedBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            Grid.SetRow(desc, 1);
+            root.Children.Add(desc);
+
+            var listPanel = new StackPanel();
+            var scroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Content = listPanel
+            };
+            Grid.SetRow(scroll, 3);
+            root.Children.Add(scroll);
+
+            var selections = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var optionButtons = new Dictionary<string, List<Button>>(StringComparer.OrdinalIgnoreCase);
+
+            Action<string, string> refreshRow = delegate(string key, string chosen)
+            {
+                List<Button> btns;
+                if (!optionButtons.TryGetValue(key, out btns)) return;
+                foreach (var b in btns)
+                {
+                    string pv = b.Tag != null ? b.Tag.ToString() : "";
+                    bool act = string.Equals(pv, chosen, StringComparison.OrdinalIgnoreCase);
+                    b.Background = act ? CinemaTheme.AccentSoftBrush : new SolidColorBrush(Color.FromArgb(14, 255, 255, 255));
+                    b.BorderBrush = act ? CinemaTheme.AccentBorderBrush : CinemaTheme.LineBrush;
+                    var tb = b.Content as TextBlock;
+                    if (tb != null) tb.Foreground = act ? CinemaTheme.Accent2Brush : CinemaTheme.MutedBrush;
+                }
+            };
+
+            Action<string> applyAll = delegate(string chosen)
+            {
+                foreach (var c in conflicts)
+                {
+                    if (c == null) continue;
+                    string k = c.ConflictKey ?? "";
+                    if (string.IsNullOrEmpty(k)) continue;
+                    bool has = false;
+                    foreach (var o in c.Options)
+                    {
+                        if (o != null && string.Equals(o.Provider, chosen, StringComparison.OrdinalIgnoreCase)) { has = true; break; }
+                    }
+                    if (!has) continue;
+                    selections[k] = chosen;
+                    refreshRow(k, chosen);
+                }
+            };
+
+            var presentProvs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var cf in conflicts)
+            {
+                if (cf == null || cf.Options == null) continue;
+                foreach (var op in cf.Options)
+                {
+                    if (op != null && !string.IsNullOrEmpty(op.Provider)) presentProvs.Add(op.Provider);
+                }
+            }
+            var batchRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
+            batchRow.Children.Add(new TextBlock { Text = "批量：", FontSize = 12.5, Foreground = CinemaTheme.MutedBrush, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 4) });
+            if (presentProvs.Contains("quark"))
+            {
+                var allQuark = CinemaTheme.CreateGlassButton("全部优先夸克", null, 32, 12);
+                allQuark.Margin = new Thickness(0, 0, 8, 4);
+                allQuark.Click += delegate { applyAll("quark"); };
+                batchRow.Children.Add(allQuark);
+            }
+            if (presentProvs.Contains("115"))
+            {
+                var all115 = CinemaTheme.CreateGlassButton("全部优先 115", null, 32, 12);
+                all115.Margin = new Thickness(0, 0, 8, 4);
+                all115.Click += delegate { applyAll("115"); };
+                batchRow.Children.Add(all115);
+            }
+            if (presentProvs.Contains("baidu"))
+            {
+                var allBaidu = CinemaTheme.CreateGlassButton("全部优先百度", null, 32, 12);
+                allBaidu.Margin = new Thickness(0, 0, 8, 4);
+                allBaidu.Click += delegate { applyAll("baidu"); };
+                batchRow.Children.Add(allBaidu);
+            }
+            Grid.SetRow(batchRow, 2);
+            root.Children.Add(batchRow);
+
+            foreach (var c in conflicts)
+            {
+                if (c == null) continue;
+                string key = c.ConflictKey ?? "";
+                var card = new Border
+                {
+                    Padding = new Thickness(12, 10, 12, 10),
+                    Margin = new Thickness(0, 0, 0, 8),
+                    CornerRadius = new CornerRadius(11),
+                    Background = new SolidColorBrush(Color.FromArgb(12, 255, 255, 255)),
+                    BorderBrush = CinemaTheme.LineBrush,
+                    BorderThickness = new Thickness(1)
+                };
+                var cs = new StackPanel();
+                string tTitle = string.IsNullOrEmpty(c.Title) ? "未命名影片" : c.Title;
+                cs.Children.Add(new TextBlock
+                {
+                    Text = tTitle + (c.Year.HasValue ? (" (" + c.Year.Value + ")") : "") + (c.Kind == "tv" ? " · 剧集" : " · 电影"),
+                    FontSize = 13.5,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = CinemaTheme.TextBrush,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+                var row = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+                var btns = new List<Button>();
+                string initial = c.DefaultProvider;
+                if (string.IsNullOrEmpty(initial) && c.Options != null && c.Options.Count > 0) initial = c.Options[0].Provider;
+                if (string.IsNullOrEmpty(initial)) initial = "quark";
+                if (!string.IsNullOrEmpty(key)) selections[key] = initial;
+                if (c.Options != null)
+                {
+                    foreach (var o in c.Options)
+                    {
+                        if (o == null) continue;
+                        string pv = o.Provider ?? "quark";
+                        string meta = DuplicateProvLabel(pv);
+                        if (o.FileCount > 0) meta += " · " + o.FileCount + " 个文件";
+                        if (!string.IsNullOrEmpty(o.BestResolution)) meta += " · " + o.BestResolution;
+                        if (o.TotalSize > 0) meta += " · " + JsonHelper.FormatBytes(o.TotalSize);
+                        var ob = new Button
+                        {
+                            Content = new TextBlock { Text = meta, FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = CinemaTheme.MutedBrush },
+                            Height = 30,
+                            Padding = new Thickness(12, 0, 12, 0),
+                            Margin = new Thickness(0, 0, 8, 6),
+                            Background = new SolidColorBrush(Color.FromArgb(14, 255, 255, 255)),
+                            BorderBrush = CinemaTheme.LineBrush,
+                            BorderThickness = new Thickness(1),
+                            Cursor = Cursors.Hand,
+                            Template = CinemaTheme.RoundedButtonTemplate(15),
+                            Tag = pv
+                        };
+                        string lk = key, lp = pv;
+                        ob.Click += delegate
+                        {
+                            if (string.IsNullOrEmpty(lk)) return;
+                            selections[lk] = lp;
+                            refreshRow(lk, lp);
+                        };
+                        btns.Add(ob);
+                        row.Children.Add(ob);
+                    }
+                }
+                if (!string.IsNullOrEmpty(key)) optionButtons[key] = btns;
+                if (!string.IsNullOrEmpty(key)) refreshRow(key, initial);
+                cs.Children.Add(row);
+                card.Child = cs;
+                listPanel.Children.Add(card);
+            }
+
+            var foot = new StackPanel();
+            var rememberChk = new CheckBox
+            {
+                Content = new TextBlock { Text = "记住本次平台选择（下次同步自动按此平台保留）", FontSize = 13, Foreground = CinemaTheme.TextBrush, Margin = new Thickness(4, 0, 0, 0) },
+                IsChecked = true,
+                Margin = new Thickness(0, 14, 0, 12)
+            };
+            foot.Children.Add(rememberChk);
+
+            var btnsRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            var skipBtn = CinemaTheme.CreateGlassButton("暂不处理", null, 38, 13);
+            skipBtn.Click += delegate { result = null; win.Close(); };
+            var okBtn = CinemaTheme.CreateIvoryButton("确认并去除重复", null, 38, 13.5);
+            okBtn.Margin = new Thickness(10, 0, 0, 0);
+            okBtn.Click += delegate
+            {
+                result = new Dictionary<string, string>(selections, StringComparer.OrdinalIgnoreCase);
+                remember = rememberChk.IsChecked == true;
+                win.Close();
+            };
+            btnsRow.Children.Add(skipBtn);
+            btnsRow.Children.Add(okBtn);
+            foot.Children.Add(btnsRow);
+            Grid.SetRow(foot, 4);
+            root.Children.Add(foot);
+
+            win.Content = root;
+            win.ShowDialog();
+            if (result == null) return null;
+            return Tuple.Create(result, remember);
+        }
+
+        /* ==================== Custom Folder Name ==================== */
+
+        public static string ShowCustomFolderNameDialog(Window owner, string title, string initialName)
+        {
+            string result = null;
+            var win = CreateBaseDialog(owner, string.IsNullOrEmpty(title) ? "新建自定义文件夹" : title, 460, 260);
+
+            var root = new Grid { Margin = new Thickness(24) };
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var head = new TextBlock
+            {
+                Text = string.IsNullOrEmpty(title) ? "新建自定义文件夹" : title,
+                FontSize = 18,
+                FontWeight = FontWeights.Bold,
+                Foreground = CinemaTheme.TextBrush,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            Grid.SetRow(head, 0);
+            root.Children.Add(head);
+
+            var desc = new TextBlock
+            {
+                Text = "为这组影片取一个名字（例如：漫威系列、周末必看、私人片单）",
+                FontSize = 12.5,
+                Foreground = CinemaTheme.MutedBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            Grid.SetRow(desc, 1);
+            root.Children.Add(desc);
+
+            var tb = new TextBox
+            {
+                Text = initialName ?? "",
+                FontSize = 14,
+                Background = CinemaTheme.BgBrush,
+                Foreground = CinemaTheme.TextBrush,
+                CaretBrush = CinemaTheme.AccentBrush,
+                BorderBrush = CinemaTheme.LineStrongBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 9, 12, 9),
+                VerticalAlignment = VerticalAlignment.Top
+            };
+            Grid.SetRow(tb, 2);
+            root.Children.Add(tb);
+
+            var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
+            var cancel = CinemaTheme.CreateGlassButton("取消", null, 38, 13.5);
+            cancel.IsCancel = true;
+            cancel.Click += delegate { win.Close(); };
+            var ok = CinemaTheme.CreateIvoryButton("确定", null, 38, 13.5);
+            ok.Margin = new Thickness(10, 0, 0, 0);
+            Action submit = delegate
+            {
+                if (!string.IsNullOrWhiteSpace(tb.Text))
+                {
+                    result = tb.Text.Trim();
+                    win.Close();
+                }
+            };
+            ok.Click += delegate { submit(); };
+            tb.PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Enter)
+                {
+                    e.Handled = true;
+                    submit();
+                }
+            };
+            btns.Children.Add(cancel);
+            btns.Children.Add(ok);
+            Grid.SetRow(btns, 3);
+            root.Children.Add(btns);
+
+            win.Loaded += delegate { try { tb.Focus(); tb.SelectAll(); } catch { } };
+            win.Content = root;
+            win.ShowDialog();
+            return result;
         }
     }
 }

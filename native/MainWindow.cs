@@ -20,6 +20,7 @@ namespace QuarkBoxNative
         private readonly AppStore _store;
         private readonly QuarkClient _quark;
         private readonly Netdisk115Client _net115;
+        private readonly BaiduClient _baidu;
         private readonly MetadataService _meta;
         private readonly LibraryScanner _scanner;
 
@@ -33,6 +34,7 @@ namespace QuarkBoxNative
         private readonly StackPanel _navPanel;
         private readonly TextBox _searchBox;
         private readonly Button _syncBtn;
+        private readonly Button _designBtn;
         private readonly Button _avatarBtn;
         private readonly Border _avatarMenu;
         private readonly TranslateTransform _avatarMenuTx;
@@ -63,7 +65,14 @@ namespace QuarkBoxNative
         private readonly TextBlock _toastText;
         private readonly DispatcherTimer _toastTimer;
 
-        private string _route = "home"; // home | movies | tv | search | detail | collection | settings
+        private string _route = "home"; // home | movies | tv | search | detail | collection | custom_folder | settings
+        private bool _cinemaDesignMode;
+        private string _activeCustomFolderId = "";
+        private string _customFolderPrevRoute = "movies";
+        private string _lastRenderedRoute = "";
+        private readonly LibraryFilterState _libFilterState = new LibraryFilterState();
+        private Border _designDockBar;
+        private StackPanel _designDockItems;
         private string _searchQuery = "";
         private string _detailItemId = "";
         private MovieCollection _activeCollection;
@@ -87,8 +96,9 @@ namespace QuarkBoxNative
             _store = store;
             _quark = new QuarkClient(_store);
             _net115 = new Netdisk115Client(_store);
+            _baidu = new BaiduClient(_store);
             _meta = new MetadataService(_store);
-            _scanner = new LibraryScanner(_store, _quark, _meta, _net115);
+            _scanner = new LibraryScanner(_store, _quark, _meta, _net115, _baidu);
 
             Title = "QuarkBox · 私人影院";
             Width = 1400;
@@ -129,6 +139,7 @@ namespace QuarkBoxNative
                 RenderTransform = pageTransform
             };
             _pageScroll.Content = _pageHost;
+            _pageScroll.PreviewDragOver += OnPageScrollPreviewDragOver;
             _appLayer.Children.Add(_pageScroll);
 
             // Capture mouse wheel everywhere on the main shell for silky smooth vertical scrolling
@@ -160,9 +171,9 @@ namespace QuarkBoxNative
             };
 
             var tbInner = new Grid { MaxWidth = 1420, Margin = new Thickness(44, 0, 44, 0) };
-            tbInner.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             tbInner.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             tbInner.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            tbInner.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             // Left: Brand
             var brandBtn = new Button
@@ -188,6 +199,7 @@ namespace QuarkBoxNative
             // Center: Pill nav
             var navBorder = new Border
             {
+                HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 CornerRadius = new CornerRadius(999),
                 Background = new SolidColorBrush(Color.FromArgb(145, 19, 22, 34)),
@@ -206,7 +218,7 @@ namespace QuarkBoxNative
             var searchBorder = new Border
             {
                 Height = 36,
-                Width = 220,
+                Width = 190,
                 CornerRadius = new CornerRadius(18),
                 Background = new SolidColorBrush(Color.FromArgb(160, 19, 22, 34)),
                 BorderBrush = CinemaTheme.LineBrush,
@@ -292,6 +304,11 @@ namespace QuarkBoxNative
             _syncBtn.Click += delegate { TriggerScanSmart(); };
             rightBar.Children.Add(_syncBtn);
 
+            _designBtn = CinemaTheme.CreateGlassButton("自设计私人影院", "folder", 36, 13);
+            _designBtn.Margin = new Thickness(0, 0, 10, 0);
+            _designBtn.Click += delegate { ToggleCinemaDesignMode(); };
+            rightBar.Children.Add(_designBtn);
+
             _avatarBtn = new Button
             {
                 Width = 36,
@@ -313,6 +330,30 @@ namespace QuarkBoxNative
             tbInner.Children.Add(rightBar);
             _topBar.Child = tbInner;
             _appLayer.Children.Add(_topBar);
+
+            // Sticky Design Mode Drop Dock pinned below TopBar
+            _designDockItems = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var dockScroll = new ScrollViewer
+            {
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                VerticalAlignment = VerticalAlignment.Center,
+                Content = _designDockItems
+            };
+            var dockWrap = new Grid { MaxWidth = 1420, Margin = new Thickness(44, 0, 44, 0) };
+            dockWrap.Children.Add(dockScroll);
+            _designDockBar = new Border
+            {
+                Height = 54,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 68, 0, 0),
+                Background = new SolidColorBrush(Color.FromArgb(236, 13, 16, 26)),
+                BorderBrush = CinemaTheme.AccentBorderBrush,
+                BorderThickness = new Thickness(0, 1, 0, 1),
+                Visibility = Visibility.Collapsed,
+                Child = dockWrap
+            };
+            _appLayer.Children.Add(_designDockBar);
 
             // Avatar dropdown menu with smooth spring fade-slide (no DropShadowEffect on text container so text stays crisp)
             _avatarMenuTx = new TranslateTransform(0, -8);
@@ -408,12 +449,12 @@ namespace QuarkBoxNative
             _root.Children.Add(_playerLayer);
 
             /* ==================== GLOBAL TOAST ==================== */
-            _toastBannerTx = new TranslateTransform(0, -14);
+            _toastBannerTx = new TranslateTransform(0, 14);
             _toastBanner = new Border
             {
                 HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(0, 78, 0, 0),
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 0, 28),
                 CornerRadius = new CornerRadius(999),
                 Background = new SolidColorBrush(Color.FromArgb(246, 18, 22, 34)),
                 BorderBrush = CinemaTheme.AccentBorderBrush,
@@ -435,12 +476,16 @@ namespace QuarkBoxNative
                 var fadeOut = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = _easeOut };
                 fadeOut.Completed += delegate { if (!_toastTimer.IsEnabled) _toastBanner.Visibility = Visibility.Collapsed; };
                 _toastBanner.BeginAnimation(UIElement.OpacityProperty, fadeOut);
-                _toastBannerTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-12.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = _easeOut });
+                _toastBannerTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(12.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = _easeOut });
             };
 
             /* ==================== EVENTS ==================== */
             _scanner.ProgressChanged += OnScanProgress;
             _scanner.LibraryUpdated += delegate { Dispatcher.BeginInvoke(new Action(RefreshCurrentView)); };
+            _scanner.DuplicateConflictsDetected += delegate(List<DuplicateConflict> conflicts)
+            {
+                Dispatcher.BeginInvoke(new Action(delegate { HandleDuplicateConflicts(conflicts); }));
+            };
 
             PreviewKeyDown += OnGlobalKeyDown;
             LocationChanged += delegate { SyncOverlay(); };
@@ -457,7 +502,7 @@ namespace QuarkBoxNative
 
         private async void OnWindowLoaded(object sender, RoutedEventArgs e)
         {
-            if (_quark.HasCookie() || _net115.HasCookie())
+            if (_quark.HasCookie() || _net115.HasCookie() || _baidu.HasAuth())
             {
                 // Optimistically show library immediately if cached, then validate active cloud sessions in background
                 _authed = true;
@@ -482,6 +527,16 @@ namespace QuarkBoxNative
                         anyValid = true;
                     }
                     catch (Netdisk115AuthException ex) { if (string.IsNullOrEmpty(lastAuthErr)) lastAuthErr = ex.Message; }
+                    catch { anyValid = true; }
+                }
+                if (_baidu.HasAuth())
+                {
+                    try
+                    {
+                        await _baidu.ValidateAndSaveAsync();
+                        anyValid = true;
+                    }
+                    catch (BaiduAuthException ex) { if (string.IsNullOrEmpty(lastAuthErr)) lastAuthErr = ex.Message; }
                     catch { anyValid = true; }
                 }
                 if (!anyValid && !string.IsNullOrEmpty(lastAuthErr))
@@ -560,6 +615,23 @@ namespace QuarkBoxNative
                             ShowToast("115 Cookie 校验失败：" + ex.Message, true);
                         }
                     }
+                    else if (provider == "baidu")
+                    {
+                        _baidu.SetCookie(cookie, true);
+                        try
+                        {
+                            await _baidu.ValidateAndSaveAsync();
+                            _authed = true;
+                            ShowAppShell();
+                            ShowToast("百度网盘登录成功");
+                            if (_store.Library.Count == 0) TriggerScanSmart();
+                        }
+                        catch (Exception ex)
+                        {
+                            _baidu.ClearAuth();
+                            ShowToast("百度 Cookie 校验失败：" + ex.Message, true);
+                        }
+                    }
                     else
                     {
                         _quark.SetCookie(cookie, true);
@@ -588,7 +660,8 @@ namespace QuarkBoxNative
                         }
                     }
                 },
-                _net115);
+                _net115,
+                _baidu);
             _loginLayer.Children.Add(_loginView);
         }
 
@@ -670,15 +743,23 @@ namespace QuarkBoxNative
             string nick = _quark.HasCookie() && _store.Config.User != null && !string.IsNullOrEmpty(_store.Config.User.Nickname)
                 ? _store.Config.User.Nickname
                 : (_net115.HasCookie() && _store.Config.User115 != null && !string.IsNullOrEmpty(_store.Config.User115.Nickname)
-                    ? _store.Config.User115.Nickname : "影院用户");
+                    ? _store.Config.User115.Nickname
+                    : (_baidu.HasAuth() && _store.Config.UserBaidu != null && !string.IsNullOrEmpty(_store.Config.UserBaidu.Nickname)
+                        ? _store.Config.UserBaidu.Nickname : "影院用户"));
             _avatarBtn.Content = new TextBlock { Text = nick.Substring(0, 1), FontSize = 14, FontWeight = FontWeights.ExtraBold, Foreground = CinemaTheme.DarkTextBrush };
 
             var menuStack = new StackPanel();
             var head = new StackPanel { Margin = new Thickness(10, 6, 10, 10) };
             head.Children.Add(new TextBlock { Text = nick, FontSize = 14, FontWeight = FontWeights.Bold, Foreground = CinemaTheme.TextBrush, TextTrimming = TextTrimming.CharacterEllipsis });
-            string mem = (_quark.HasCookie() && _net115.HasCookie()) ? "夸克 + 115 双网盘已连接"
+            var connNames = new List<string>();
+            if (_quark.HasCookie()) connNames.Add("夸克");
+            if (_net115.HasCookie()) connNames.Add("115");
+            if (_baidu.HasAuth()) connNames.Add("百度");
+            string mem = connNames.Count >= 2
+                ? (string.Join(" + ", connNames.ToArray()) + " 多网盘已连接")
                 : (_net115.HasCookie() ? "115 网盘已连接"
-                : (_store.Config.Member != null && !string.IsNullOrEmpty(_store.Config.Member.MemberType) ? _store.Config.Member.MemberType : "夸克网盘已连接"));
+                : (_baidu.HasAuth() ? "百度网盘已连接"
+                : (_store.Config.Member != null && !string.IsNullOrEmpty(_store.Config.Member.MemberType) ? _store.Config.Member.MemberType : "夸克网盘已连接")));
             head.Children.Add(new TextBlock { Text = mem, FontSize = 11.5, Foreground = CinemaTheme.AccentBrush, Margin = new Thickness(0, 2, 0, 0) });
             menuStack.Children.Add(head);
             menuStack.Children.Add(new Border { Height = 1, Background = CinemaTheme.LineBrush, Margin = new Thickness(4, 0, 4, 6) });
@@ -776,6 +857,21 @@ namespace QuarkBoxNative
         {
             if (route != "detail") _prevRoute = _route;
             _route = route;
+            if (route == "movies")
+            {
+                _libFilterState.Filter = "movie";
+                _libFilterState.Genre = "all";
+            }
+            else if (route == "tv")
+            {
+                _libFilterState.Filter = "tv";
+                _libFilterState.Genre = "all";
+            }
+            else if (route == "search")
+            {
+                _libFilterState.Filter = "all";
+                _libFilterState.Genre = "all";
+            }
             BuildNavBar();
             RenderCurrentView(true);
             ResetPageScroll();
@@ -842,6 +938,43 @@ namespace QuarkBoxNative
         private void RenderCurrentView(bool animate = false)
         {
             if (!_authed) return;
+            CustomFolder resolvedCustomFolder = null;
+            if (_route == "custom_folder")
+            {
+                lock (_store.ConfigLock)
+                {
+                    if (_store.Config != null && _store.Config.CustomFolders != null)
+                    {
+                        foreach (var f in _store.Config.CustomFolders)
+                        {
+                            if (f != null && string.Equals(f.Id, _activeCustomFolderId, StringComparison.OrdinalIgnoreCase)) { resolvedCustomFolder = f; break; }
+                        }
+                    }
+                }
+                if (resolvedCustomFolder == null)
+                {
+                    _activeCustomFolderId = "";
+                    _route = (string.IsNullOrEmpty(_customFolderPrevRoute) || _customFolderPrevRoute == "custom_folder" || _customFolderPrevRoute == "detail") ? "movies" : _customFolderPrevRoute;
+                    BuildNavBar();
+                }
+            }
+
+            double keepScrollOffset = (!animate && _route == _lastRenderedRoute && _pageScroll != null) ? _pageScroll.VerticalOffset : -1.0;
+            _lastRenderedRoute = _route;
+
+            if (_designBtn != null)
+            {
+                CinemaTheme.SetButtonLabel(
+                    _designBtn,
+                    _cinemaDesignMode ? "✓ 完成设计" : "自设计私人影院",
+                    _cinemaDesignMode ? CinemaTheme.DarkTextBrush : CinemaTheme.TextBrush);
+                _designBtn.Background = _cinemaDesignMode
+                    ? (Brush)CinemaTheme.AccentBrush
+                    : new SolidColorBrush(Color.FromArgb(20, 255, 255, 255));
+                _designBtn.BorderBrush = _cinemaDesignMode
+                    ? (Brush)CinemaTheme.AccentBrush
+                    : CinemaTheme.LineStrongBrush;
+            }
             if (_route == "home")
             {
                 _pageHost.Content = MainViews.BuildHomeView(
@@ -858,14 +991,34 @@ namespace QuarkBoxNative
                     OpenDetail, OpenPlayer,
                     delegate { _searchBox.Text = ""; _searchQuery = ""; Navigate("home"); },
                     PickFolderAndScan, ScanEntireDrive, OpenCollection,
-                    DoRematch, DoDeleteItem);
+                    DoRematch, DoDeleteItem,
+                    _cinemaDesignMode, ToggleCinemaDesignMode,
+                    NewCustomFolder, OpenCustomFolder, RenameCustomFolder, DeleteCustomFolder,
+                    MoveItemToFolder, NewFolderWithItem, AdoptCollectionWithItem, _libFilterState);
+            }
+            else if (_route == "custom_folder")
+            {
+                CustomFolder cf = resolvedCustomFolder;
+                _pageHost.Content = MainViews.BuildCustomFolderView(
+                    cf, _store, _meta, _cinemaDesignMode,
+                    delegate
+                    {
+                        string backRoute = (string.IsNullOrEmpty(_customFolderPrevRoute) || _customFolderPrevRoute == "custom_folder" || _customFolderPrevRoute == "detail") ? "movies" : _customFolderPrevRoute;
+                        Navigate(backRoute);
+                    },
+                    ToggleCinemaDesignMode,
+                    RenameCustomFolder, DeleteCustomFolder,
+                    delegate(string itemId, string folderId) { CustomFolderHelper.RemoveItemFromFolder(_store, itemId, folderId); ShowToast("已移出文件夹"); RenderCurrentView(); },
+                    OpenDetail, OpenPlayer, DoRematch, DoDeleteItem,
+                    MoveItemToFolder, NewFolderWithItem, BuildAvailableCollectionsForFolders(), AdoptCollectionWithItem);
             }
             else if (_route == "collection")
             {
                 _pageHost.Content = MainViews.BuildCollectionView(
                     _activeCollection, _store, _meta,
                     delegate { Navigate(string.IsNullOrEmpty(_collectionPrevRoute) ? "movies" : _collectionPrevRoute); },
-                    OpenDetail, OpenPlayer, DoRematch, DoDeleteItem);
+                    OpenDetail, OpenPlayer, DoRematch, DoDeleteItem,
+                    _cinemaDesignMode, MoveItemToFolder, NewFolderWithItem, AdoptCollectionWithItem);
             }
             else if (_route == "detail")
             {
@@ -890,7 +1043,27 @@ namespace QuarkBoxNative
                     DoConnect115, DoDisconnect115, AddScanRoot115, TogglePreferOriginalStream, DoConnectQuark,
                     _availableUpdate,
                     DoSaveTmdbConfig, DoTestTmdbConnectionAsync, DoSaveExternalPlayerPath, DoPickExternalPlayerPath,
-                    DoShowLanSync, DoExportSyncJson, DoImportSyncJson, ToggleAutoCloudSync, DoCloudSyncNow);
+                    DoShowLanSync, DoExportSyncJson, DoImportSyncJson, ToggleAutoCloudSync, DoCloudSyncNow,
+                    DoConnectBaidu, DoDisconnectBaidu, AddScanRootBaidu, DoClearDuplicateChoices);
+            }
+            UpdateDesignDockBar();
+            if (keepScrollOffset > 0 && _pageScroll != null)
+            {
+                double savedOffset = keepScrollOffset;
+                _updatingScrollInternally = true;
+                _scrollTargetY = savedOffset;
+                _pageScroll.ScrollToVerticalOffset(savedOffset);
+                _updatingScrollInternally = false;
+                Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(delegate
+                {
+                    if (_pageScroll != null)
+                    {
+                        _updatingScrollInternally = true;
+                        _scrollTargetY = savedOffset;
+                        _pageScroll.ScrollToVerticalOffset(savedOffset);
+                        _updatingScrollInternally = false;
+                    }
+                }));
             }
             if (animate) AnimatePageEntrance(_route == "detail");
         }
@@ -994,8 +1167,20 @@ namespace QuarkBoxNative
 
         private void PickFolderAndScan()
         {
-            string prov = (!_quark.HasCookie() && _net115.HasCookie()) ? "115" : "quark";
-            var root = Dialogs.ShowFolderPicker(this, _quark, _net115, prov);
+            PickFolderAndScan("");
+        }
+
+        private void PickFolderAndScan(string provider)
+        {
+            string prov = provider;
+            if (string.IsNullOrEmpty(prov))
+            {
+                if (_quark.HasCookie()) prov = "quark";
+                else if (_net115.HasCookie()) prov = "115";
+                else if (_baidu.HasAuth()) prov = "baidu";
+                else prov = "quark";
+            }
+            var root = Dialogs.ShowFolderPicker(this, _quark, _net115, prov, _baidu);
             if (root == null) return;
             _scanner.StartAppendScanAsync(new List<ScanRoot> { root });
         }
@@ -1015,12 +1200,460 @@ namespace QuarkBoxNative
         private void AddScanRoot115()
         {
             if (!_net115.HasCookie()) { DoConnect115(); return; }
-            var root = Dialogs.ShowFolderPicker(this, _quark, _net115, "115");
+            var root = Dialogs.ShowFolderPicker(this, _quark, _net115, "115", _baidu);
             if (root == null) return;
-            _store.Config.ScanRoots.RemoveAll(delegate(ScanRoot r) { return r.Provider == "115" && r.Fid == root.Fid; });
+            _store.Config.ScanRoots.RemoveAll(delegate(ScanRoot r) { return string.Equals(r.Provider, "115", StringComparison.OrdinalIgnoreCase) && r.Fid == root.Fid; });
             _store.Config.ScanRoots.Add(root);
             _store.SaveConfig();
             ShowToast("已添加 115 目录：" + root.Name);
+            RenderCurrentView();
+        }
+
+        private void AddScanRootBaidu()
+        {
+            if (!_baidu.HasAuth()) { DoConnectBaidu(); return; }
+            var root = Dialogs.ShowFolderPicker(this, _quark, _net115, "baidu", _baidu);
+            if (root == null) return;
+            _store.Config.ScanRoots.RemoveAll(delegate(ScanRoot r) { return string.Equals(r.Provider, "baidu", StringComparison.OrdinalIgnoreCase) && r.Fid == root.Fid; });
+            _store.Config.ScanRoots.Add(root);
+            _store.SaveConfig();
+            ShowToast("已添加百度目录：" + root.Name);
+            RenderCurrentView();
+        }
+
+        private void DoConnectBaidu()
+        {
+            if (Dialogs.ShowBaiduQrLoginDialog(this, _baidu))
+            {
+                UpdateAvatarDisplay();
+                RenderCurrentView();
+                ShowToast("百度网盘已连接，可添加百度目录同步片库");
+            }
+        }
+
+        private void DoDisconnectBaidu()
+        {
+            if (!Dialogs.ShowConfirm(this, "断开百度网盘连接？", "将清除本机百度网盘登录凭据与百度扫描目录；夸克 / 115 连接不受影响。", "确认断开", true))
+                return;
+            _baidu.ClearAuth();
+            _store.Config.ScanRoots.RemoveAll(delegate(ScanRoot r) { return string.Equals(r.Provider, "baidu", StringComparison.OrdinalIgnoreCase); });
+            _store.SaveConfig();
+            if (!_quark.HasCookie() && !_net115.HasCookie())
+            {
+                _authed = false;
+                ShowLoginScreen("");
+            }
+            else
+            {
+                UpdateAvatarDisplay();
+                RenderCurrentView();
+                ShowToast("已断开百度网盘");
+            }
+        }
+
+        private void DoClearDuplicateChoices()
+        {
+            if (_store.Config.DuplicatePlatformChoices == null) _store.Config.DuplicatePlatformChoices = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            int n = _store.Config.DuplicatePlatformChoices.Count;
+            _store.Config.DuplicatePlatformChoices.Clear();
+            _store.SaveConfig();
+            ShowToast("已清除 " + n + " 条跨网盘重复平台记忆");
+            RenderCurrentView();
+        }
+
+        private void HandleDuplicateConflicts(List<DuplicateConflict> conflicts)
+        {
+            if (!_authed || _playerOpen || conflicts == null || conflicts.Count == 0) return;
+            var res = Dialogs.ShowDuplicatePlatformDialog(this, conflicts, _store);
+            if (res == null || res.Item1 == null) return;
+            if (res.Item2)
+            {
+                if (_store.Config.DuplicatePlatformChoices == null) _store.Config.DuplicatePlatformChoices = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in res.Item1)
+                {
+                    if (string.IsNullOrEmpty(kv.Key)) continue;
+                    _store.Config.DuplicatePlatformChoices[kv.Key] = kv.Value;
+                }
+            }
+            int applied = 0;
+            lock (_store.LibraryLock)
+            {
+                applied = LibraryScanner.ApplyDuplicatePlatformChoices(_store.Library, res.Item1);
+                _store.SaveLibrary();
+            }
+            _store.SaveConfig();
+            BuildNavBar();
+            RenderCurrentView(false);
+            ShowToast("已按所选平台保留并去除重复（" + applied + " 部影片）");
+            var unusedDupPush = LibrarySyncService.PushToQuarkCloudAsync(_store, _quark, false);
+        }
+
+        /* ==================== 自设计私人影院 ==================== */
+
+        private Border MakeDockPill(string label, bool accent, bool danger, Action onClick, Action<string> onDropItem)
+        {
+            Brush baseBg = accent ? CinemaTheme.AccentSoftBrush : (danger ? new SolidColorBrush(Color.FromArgb(46, 224, 92, 92)) : new SolidColorBrush(Color.FromArgb(24, 255, 255, 255)));
+            Brush baseBd = accent ? CinemaTheme.AccentBorderBrush : (danger ? new SolidColorBrush(Color.FromArgb(140, 224, 92, 92)) : CinemaTheme.LineStrongBrush);
+            Brush fg = accent ? CinemaTheme.Accent2Brush : (danger ? new SolidColorBrush(Color.FromRgb(255, 165, 165)) : CinemaTheme.TextBrush);
+
+            var pill = new Border
+            {
+                Height = 34,
+                CornerRadius = new CornerRadius(17),
+                Padding = new Thickness(14, 0, 14, 0),
+                Margin = new Thickness(0, 0, 10, 0),
+                Background = baseBg,
+                BorderBrush = baseBd,
+                BorderThickness = new Thickness(1.2),
+                AllowDrop = onDropItem != null,
+                Cursor = onClick != null ? Cursors.Hand : Cursors.Arrow
+            };
+            pill.Child = new TextBlock
+            {
+                Text = label,
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = fg,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false
+            };
+            if (onClick != null)
+            {
+                pill.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    onClick();
+                };
+            }
+            if (onDropItem != null)
+            {
+                pill.DragEnter += delegate(object s, DragEventArgs e)
+                {
+                    if (e.Data != null && e.Data.GetDataPresent("QuarkBoxMediaId"))
+                    {
+                        e.Effects = DragDropEffects.Move;
+                        pill.BorderBrush = CinemaTheme.AccentBrush;
+                        pill.BorderThickness = new Thickness(2);
+                        pill.Background = new SolidColorBrush(Color.FromArgb(88, 226, 179, 89));
+                    }
+                    else e.Effects = DragDropEffects.None;
+                    e.Handled = true;
+                };
+                pill.DragOver += delegate(object s, DragEventArgs e)
+                {
+                    e.Effects = (e.Data != null && e.Data.GetDataPresent("QuarkBoxMediaId")) ? DragDropEffects.Move : DragDropEffects.None;
+                    e.Handled = true;
+                };
+                pill.DragLeave += delegate
+                {
+                    pill.BorderBrush = baseBd;
+                    pill.BorderThickness = new Thickness(1.2);
+                    pill.Background = baseBg;
+                };
+                pill.Drop += delegate(object s, DragEventArgs e)
+                {
+                    pill.BorderBrush = baseBd;
+                    pill.BorderThickness = new Thickness(1.2);
+                    pill.Background = baseBg;
+                    if (e.Data != null && e.Data.GetDataPresent("QuarkBoxMediaId"))
+                    {
+                        string itemId = Convert.ToString(e.Data.GetData("QuarkBoxMediaId"));
+                        if (!string.IsNullOrEmpty(itemId))
+                        {
+                            onDropItem(itemId);
+                            e.Effects = DragDropEffects.Move;
+                        }
+                    }
+                    e.Handled = true;
+                };
+            }
+            return pill;
+        }
+
+        private void UpdateDesignDockBar()
+        {
+            if (_designDockBar == null || _designDockItems == null) return;
+            bool show = _cinemaDesignMode && (_route == "movies" || _route == "tv" || _route == "search" || _route == "collection" || _route == "custom_folder");
+            _designDockBar.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            if (_pageHost != null)
+            {
+                _pageHost.Margin = new Thickness(0, show ? 56 : 0, 0, 0);
+            }
+            if (!show) return;
+
+            _designDockItems.Children.Clear();
+            List<CustomFolder> folders = null;
+            lock (_store.ConfigLock)
+            {
+                folders = (_store.Config != null && _store.Config.CustomFolders != null)
+                    ? new List<CustomFolder>(_store.Config.CustomFolders)
+                    : new List<CustomFolder>();
+            }
+
+            if (_route == "custom_folder")
+            {
+                _designDockItems.Children.Add(MakeDockPill(
+                    "拖到此处移出当前文件夹",
+                    false,
+                    true,
+                    null,
+                    delegate(string itemId)
+                    {
+                        CustomFolderHelper.RemoveItemFromFolder(_store, itemId, _activeCustomFolderId);
+                        ShowToast("已移出文件夹");
+                        RenderCurrentView(false);
+                    }));
+                _designDockItems.Children.Add(MakeDockPill(
+                    "+ 新建并转入",
+                    true,
+                    false,
+                    null,
+                    delegate(string itemId) { NewFolderWithItem(itemId); }));
+                foreach (var f in folders)
+                {
+                    if (f == null || string.Equals(f.Id, _activeCustomFolderId, StringComparison.OrdinalIgnoreCase)) continue;
+                    var lf = f;
+                    int cnt = lf.ItemIds != null ? lf.ItemIds.Count : 0;
+                    _designDockItems.Children.Add(MakeDockPill(
+                        lf.Name + " (" + cnt + ")",
+                        false,
+                        false,
+                        delegate { OpenCustomFolder(lf); },
+                        delegate(string itemId) { MoveItemToFolder(itemId, lf.Id); }));
+                }
+            }
+            else
+            {
+                _designDockItems.Children.Add(new TextBlock
+                {
+                    Text = "拖入归类：",
+                    FontSize = 12.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = CinemaTheme.MutedBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 10, 0)
+                });
+                _designDockItems.Children.Add(MakeDockPill(
+                    "+ 新建文件夹",
+                    true,
+                    false,
+                    NewCustomFolder,
+                    NewFolderWithItem));
+                foreach (var f in folders)
+                {
+                    if (f == null) continue;
+                    var lf = f;
+                    int cnt = lf.ItemIds != null ? lf.ItemIds.Count : 0;
+                    _designDockItems.Children.Add(MakeDockPill(
+                        lf.Name + " (" + cnt + ")",
+                        false,
+                        false,
+                        delegate { OpenCustomFolder(lf); },
+                        delegate(string itemId) { MoveItemToFolder(itemId, lf.Id); }));
+                }
+            }
+        }
+
+        private void OnPageScrollPreviewDragOver(object sender, DragEventArgs e)
+        {
+            if (!_cinemaDesignMode || e.Data == null || !e.Data.GetDataPresent("QuarkBoxMediaId")) return;
+            Point pos = e.GetPosition(_pageScroll);
+            double h = _pageScroll.ActualHeight;
+            double dockBottom = (_designDockBar != null && _designDockBar.Visibility == Visibility.Visible) ? 124.0 : 68.0;
+            double curOffset = _pageScroll.VerticalOffset;
+            double newOffset = -1.0;
+            if (pos.Y >= dockBottom && pos.Y <= dockBottom + 56.0 && curOffset > 0.5)
+            {
+                newOffset = Math.Max(0.0, curOffset - 18.0);
+            }
+            else if (h > 140.0 && pos.Y >= h - 72.0 && pos.Y <= h && curOffset < _pageScroll.ScrollableHeight - 0.5)
+            {
+                newOffset = Math.Min(_pageScroll.ScrollableHeight, curOffset + 18.0);
+            }
+            if (newOffset >= 0.0)
+            {
+                if (_smoothScrollActive)
+                {
+                    _smoothScrollActive = false;
+                    CompositionTarget.Rendering -= OnSmoothScrollTick;
+                }
+                _updatingScrollInternally = true;
+                _scrollTargetY = newOffset;
+                _pageScroll.ScrollToVerticalOffset(newOffset);
+                _updatingScrollInternally = false;
+            }
+        }
+
+        private List<MovieCollection> BuildAvailableCollectionsForFolders()
+        {
+            var result = new List<MovieCollection>();
+            var folderedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            lock (_store.ConfigLock)
+            {
+                if (_store.Config != null && _store.Config.CustomFolders != null)
+                {
+                    foreach (var cf in _store.Config.CustomFolders)
+                    {
+                        if (cf == null || cf.ItemIds == null) continue;
+                        foreach (var fid in cf.ItemIds)
+                        {
+                            if (!string.IsNullOrEmpty(fid)) folderedIds.Add(fid);
+                        }
+                    }
+                }
+            }
+            List<MediaItem> pool;
+            lock (_store.LibraryLock)
+            {
+                pool = _store.Library.Where(delegate(MediaItem x)
+                {
+                    return x != null && !folderedIds.Contains(x.Id);
+                }).ToList();
+            }
+            var entries = MediaParser.BuildLibraryDisplayEntries(pool, true, "recent");
+            foreach (var ent in entries)
+            {
+                if (ent != null && ent.IsCollection && ent.Collection != null)
+                    result.Add(ent.Collection);
+            }
+            return result;
+        }
+
+        private void AdoptCollectionWithItem(string itemId, MovieCollection col)
+        {
+            if (col == null || string.IsNullOrEmpty(col.Title)) return;
+            var ids = new List<string>();
+            if (col.Items != null)
+            {
+                foreach (var it in col.Items)
+                {
+                    if (it != null && !string.IsNullOrEmpty(it.Id)) ids.Add(it.Id);
+                }
+            }
+            if (!string.IsNullOrEmpty(itemId) && !ids.Contains(itemId)) ids.Add(itemId);
+            var folder = CustomFolderHelper.AdoptCollectionAsFolder(_store, col.Title, ids);
+            if (folder != null) ShowToast("已转为自定义文件夹：" + folder.Name);
+            RenderCurrentView();
+        }
+
+        private void ToggleCinemaDesignMode()
+        {
+            _cinemaDesignMode = !_cinemaDesignMode;
+            bool switchedRoute = false;
+            if (_cinemaDesignMode)
+            {
+                if (_route == "home" || _route == "detail" || _route == "settings" || _route == "collection" || _route == "search")
+                {
+                    _route = "movies";
+                    _activeCustomFolderId = "";
+                    _libFilterState.Filter = "movie";
+                    _libFilterState.Genre = "all";
+                    switchedRoute = true;
+                }
+                ShowToast("已进入自设计私人影院：拖动海报到顶部停靠栏或文件夹卡片即可归类");
+            }
+            else
+            {
+                ShowToast("已退出设计模式，恢复正常播放");
+            }
+            BuildNavBar();
+            RenderCurrentView(false);
+            if (switchedRoute) ResetPageScroll();
+        }
+
+        private void NewCustomFolder()
+        {
+            string name = Dialogs.ShowCustomFolderNameDialog(this, "新建自定义文件夹", "");
+            if (string.IsNullOrWhiteSpace(name)) return;
+            var folder = new CustomFolder
+            {
+                Id = "cf_" + Guid.NewGuid().ToString("N").Substring(0, 12),
+                Name = name.Trim(),
+                ItemIds = new List<string>(),
+                CreatedAt = JsonHelper.NowMs(),
+                UpdatedAt = JsonHelper.NowMs()
+            };
+            CustomFolderHelper.CreateCustomFolder(_store, folder);
+            ShowToast("已创建文件夹：" + folder.Name);
+            RenderCurrentView();
+        }
+
+        private void NewFolderWithItem(string itemId)
+        {
+            string name = Dialogs.ShowCustomFolderNameDialog(this, "新建文件夹并放入", "");
+            if (string.IsNullOrWhiteSpace(name)) return;
+            var folder = new CustomFolder
+            {
+                Id = "cf_" + Guid.NewGuid().ToString("N").Substring(0, 12),
+                Name = name.Trim(),
+                ItemIds = new List<string>(),
+                CreatedAt = JsonHelper.NowMs(),
+                UpdatedAt = JsonHelper.NowMs()
+            };
+            CustomFolderHelper.CreateCustomFolder(_store, folder);
+            if (!string.IsNullOrEmpty(itemId))
+                CustomFolderHelper.MoveItemToFolder(_store, itemId, folder.Id);
+            ShowToast("已新建文件夹并放入：" + folder.Name);
+            RenderCurrentView();
+        }
+
+        private void OpenCustomFolder(CustomFolder folder)
+        {
+            if (folder == null) return;
+            if (_route != "custom_folder" && _route != "detail") _customFolderPrevRoute = _route;
+            _activeCustomFolderId = folder.Id;
+            _route = "custom_folder";
+            BuildNavBar();
+            RenderCurrentView(true);
+            ResetPageScroll();
+        }
+
+        private void RenameCustomFolder(CustomFolder folder)
+        {
+            if (folder == null) return;
+            string name = Dialogs.ShowCustomFolderNameDialog(this, "重命名自定义文件夹", folder.Name);
+            if (string.IsNullOrWhiteSpace(name)) return;
+            lock (_store.ConfigLock)
+            {
+                folder.Name = name.Trim();
+                folder.UpdatedAt = JsonHelper.NowMs();
+            }
+            _store.SaveConfig();
+            ShowToast("已重命名为：" + folder.Name);
+            RenderCurrentView();
+        }
+
+        private void DeleteCustomFolder(CustomFolder folder)
+        {
+            if (folder == null) return;
+            if (!Dialogs.ShowConfirm(this, "删除自定义文件夹？", "将删除文件夹「" + folder.Name + "」，其中的影片仍会保留在片库中。", "确认删除", true))
+                return;
+            CustomFolderHelper.DeleteFolder(_store, folder.Id);
+            bool leftCurrent = false;
+            if (string.Equals(_activeCustomFolderId, folder.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                _activeCustomFolderId = "";
+                _route = (string.IsNullOrEmpty(_customFolderPrevRoute) || _customFolderPrevRoute == "custom_folder" || _customFolderPrevRoute == "detail") ? "movies" : _customFolderPrevRoute;
+                leftCurrent = true;
+            }
+            ShowToast("已删除文件夹：" + folder.Name);
+            if (leftCurrent)
+            {
+                BuildNavBar();
+                RenderCurrentView(true);
+                ResetPageScroll();
+            }
+            else
+            {
+                RenderCurrentView();
+            }
+        }
+
+        private void MoveItemToFolder(string itemId, string folderId)
+        {
+            if (string.IsNullOrEmpty(itemId) || string.IsNullOrEmpty(folderId)) return;
+            CustomFolderHelper.MoveItemToFolder(_store, itemId, folderId);
+            ShowToast("已放入文件夹");
             RenderCurrentView();
         }
 
@@ -1068,9 +1701,9 @@ namespace QuarkBoxNative
             if (!Dialogs.ShowConfirm(this, "断开 115 网盘连接？", "将清除本机 115 登录凭据；若尚未连接夸克网盘则返回登录页。", "确认断开", true))
                 return;
             _net115.ClearAuth();
-            _store.Config.ScanRoots.RemoveAll(delegate(ScanRoot r) { return r.Provider == "115"; });
+            _store.Config.ScanRoots.RemoveAll(delegate(ScanRoot r) { return string.Equals(r.Provider, "115", StringComparison.OrdinalIgnoreCase); });
             _store.SaveConfig();
-            if (!_quark.HasCookie())
+            if (!_quark.HasCookie() && !_baidu.HasAuth())
             {
                 _authed = false;
                 ShowLoginScreen("");
@@ -1117,6 +1750,7 @@ namespace QuarkBoxNative
             var all = new List<ScanRoot>();
             if (_quark.HasCookie()) all.Add(new ScanRoot { Provider = "quark", Fid = "0", Name = "夸克全部文件", Path = "/" });
             if (_net115.HasCookie()) all.Add(new ScanRoot { Provider = "115", Fid = "0", Name = "115 全部文件", Path = "/" });
+            if (_baidu.HasAuth()) all.Add(new ScanRoot { Provider = "baidu", Fid = "/", Name = "百度全部文件", Path = "/" });
             if (all.Count == 0) all.Add(new ScanRoot { Provider = "quark", Fid = "0", Name = "全部文件", Path = "/" });
             _store.Config.ScanRoots = all;
             _store.SaveConfig();
@@ -1129,6 +1763,7 @@ namespace QuarkBoxNative
             {
                 if (_quark.HasCookie()) await _quark.ValidateAndSaveAsync();
                 if (_net115.HasCookie()) await _net115.ValidateAndSaveAsync();
+                if (_baidu.HasAuth()) await _baidu.ValidateAndSaveAsync();
                 UpdateAvatarDisplay();
                 RenderCurrentView();
                 ShowToast("账号状态已刷新");
@@ -1144,7 +1779,7 @@ namespace QuarkBoxNative
             if (!Dialogs.ShowConfirm(this, "退出当前夸克账号？", "本机片库和观看记录会保留，下次扫码登录即可恢复。", "退出登录", true))
                 return;
             _quark.ClearAuth();
-            if (!_net115.HasCookie())
+            if (!_net115.HasCookie() && !_baidu.HasAuth())
             {
                 _authed = false;
                 ShowLoginScreen("");
@@ -1153,7 +1788,7 @@ namespace QuarkBoxNative
             {
                 UpdateAvatarDisplay();
                 RenderCurrentView();
-                ShowToast("已退出夸克账号（115 仍保持连接）");
+                ShowToast("已退出夸克账号（其他网盘仍保持连接）");
             }
         }
 
@@ -1269,7 +1904,7 @@ namespace QuarkBoxNative
             if (item == null || item.Files.Count == 0) return;
             var file = (!string.IsNullOrEmpty(fid) ? item.Files.Find(delegate(MediaFile f) { return f.Fid == fid; }) : null) ?? item.Files[0];
             ShowToast("正在解析原画加速链并启动外部播放器…");
-            var res = await ExternalPlayerService.LaunchExternalAsync(_store, _quark, _net115, item, file);
+            var res = await ExternalPlayerService.LaunchExternalAsync(_store, _quark, _net115, item, file, "", _baidu);
             ShowToast(res.Item2, !res.Item1);
         }
 
@@ -1464,7 +2099,8 @@ namespace QuarkBoxNative
                 _playerOverlay = new PlayerOverlayWindow(
                     this, _store, _quark, _mpvHost,
                     ClosePlayer, ToggleFullscreen, delegate { return _isFullscreen; }, _net115,
-                    delegate(MediaItem it, MediaFile f) { DoPlayExternal(it, f != null ? f.Fid : null); });
+                    delegate(MediaItem it, MediaFile f) { DoPlayExternal(it, f != null ? f.Fid : null); },
+                    _baidu);
             }
         }
 
@@ -1586,7 +2222,7 @@ namespace QuarkBoxNative
             _toastBanner.BorderBrush = error ? CinemaTheme.DangerBrush : CinemaTheme.AccentBorderBrush;
             _toastBanner.Visibility = Visibility.Visible;
             _toastBanner.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(200)) { EasingFunction = _easeOut });
-            _toastBannerTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-14.0, 0.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = _quintOut });
+            _toastBannerTx.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(14.0, 0.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = _quintOut });
             _toastTimer.Stop();
             _toastTimer.Start();
         }
