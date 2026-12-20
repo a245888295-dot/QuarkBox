@@ -144,6 +144,36 @@ jobs:
               s = s.replace(old_sync, new_sync)
               p.write_text(s, encoding='utf-8')
 
+          p = pathlib.Path('ios/Sources/App/PlayerViewIOS.swift')
+          s = p.read_text(encoding='utf-8')
+          old_cb = '\n'.join([
+              '        let refreshCb: (@Sendable () async -> String?)? = (!fidSnap.isEmpty || !pcSnap.isEmpty) ? {',
+              '            if is115 {',
+              '                return try? await n115Client.getDownloadUrlWithCookie(pickCode: pcSnap.isEmpty ? fidSnap : pcSnap, force: true).url',
+              '            } else {',
+              '                return try? await qClient.getDownloadUrl(fid: fidSnap, force: true)',
+              '            }',
+              '        } : nil',
+          ])
+          new_cb = '\n'.join([
+              '        let is115Snap = is115',
+              '        let refreshCb: (@Sendable () async -> String?)',
+              '        if !fidSnap.isEmpty || !pcSnap.isEmpty {',
+              '            refreshCb = {',
+              '                if is115Snap {',
+              '                    return try? await n115Client.getDownloadUrlWithCookie(pickCode: pcSnap.isEmpty ? fidSnap : pcSnap, force: true).url',
+              '                } else {',
+              '                    return try? await qClient.getDownloadUrl(fid: fidSnap, force: true)',
+              '                }',
+              '            }',
+              '        } else {',
+              '            refreshCb = nil',
+              '        }',
+          ])
+          if old_cb in s:
+              s = s.replace(old_cb, new_cb)
+              p.write_text(s, encoding='utf-8')
+
           left = []
           for f in pathlib.Path('ios/Sources').rglob('*.swift'):
               t = f.read_text(encoding='utf-8')
