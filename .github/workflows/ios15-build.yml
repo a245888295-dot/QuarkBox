@@ -72,11 +72,88 @@ jobs:
                   changed += 1
                   f.write_text(s, encoding='utf-8')
 
+          # 5) apple-core 里的 iOS 16 API 降级（ContinuousClock / Duration / Task.sleep(for:)）
+          p = pathlib.Path('apple-core/Sources/QuarkBoxCore/LibraryScanner.swift')
+          s = p.read_text(encoding='utf-8')
+          s = s.replace('var deadline = ContinuousClock.now + .milliseconds(800)',
+                        'var deadline = Date().addingTimeInterval(0.8)')
+          s = s.replace('ContinuousClock.now >= deadline', 'Date() >= deadline')
+          s = s.replace('deadline = ContinuousClock.now + .milliseconds(800)',
+                        'deadline = Date().addingTimeInterval(0.8)')
+          s = s.replace('try? await Task.sleep(until: wake, clock: .continuous)',
+                        'let waitSec = max(0, wake.timeIntervalSinceNow)\n                            try? await Task.sleep(nanoseconds: UInt64(waitSec * 1_000_000_000))')
+          p.write_text(s, encoding='utf-8')
+
+          p = pathlib.Path('apple-core/Sources/QuarkBoxCore/MetadataService.swift')
+          s = p.read_text(encoding='utf-8')
+          if 'ContinuousClock' in s:
+              start = s.index('    // A single token per host.')
+              end = s.index('    private let douban = RequestPacer()', start)
+              pacer = '\n'.join([
+                  '    // A single token per host. Recheck after every suspension, including backoff changes.',
+                  '    private actor RequestPacer {',
+                  '        private let normal: TimeInterval',
+                  '        private var last: Date?',
+                  '        private var cooldown: Date?',
+                  '',
+                  '        init(interval: TimeInterval = 0.36) { normal = interval }',
+                  '',
+                  '        func acquire() async throws {',
+                  '            while true {',
+                  '                try Task.checkCancellation()',
+                  '                let now = Date()',
+                  '                let interval: TimeInterval = cooldown == nil ? normal : 0.95',
+                  '                if let last, now.timeIntervalSince(last) < interval {',
+                  '                    let wait = interval - now.timeIntervalSince(last)',
+                  '                    try await Task.sleep(nanoseconds: UInt64(max(0, wait) * 1_000_000_000))',
+                  '                    continue',
+                  '                }',
+                  '                last = now',
+                  '                return',
+                  '            }',
+                  '        }',
+                  '',
+                  '        func record(_ status: Int) {',
+                  '            guard normal < 0.95 else { return }',
+                  '            if status == 403 || status == 429 {',
+                  '                cooldown = Date().addingTimeInterval(20)',
+                  '            } else if (200..<300).contains(status), let until = cooldown, Date() >= until {',
+                  '                cooldown = nil',
+                  '            }',
+                  '        }',
+                  '    }',
+              ]) + '\n'
+              s = s[:start] + pacer + s[end:]
+              s = s.replace('private let wmdb = RequestPacer(interval: .milliseconds(3500))',
+                            'private let wmdb = RequestPacer(interval: 3.5)')
+              s = s.replace('try await Task.sleep(for: .milliseconds(1600))',
+                            'try await Task.sleep(nanoseconds: 1_600_000_000)')
+              p.write_text(s, encoding='utf-8')
+
+          p = pathlib.Path('apple-core/Sources/QuarkBoxCore/LibrarySyncService.swift')
+          s = p.read_text(encoding='utf-8')
+          old_sync = '\n'.join([
+              '            if let localPath = store.resolveLocalCoverPath(for: it), !localPath.isEmpty {',
+              '                d["coverFile"] = URL(fileURLWithPath: localPath).lastPathComponent',
+              '            }'])
+          new_sync = '\n'.join([
+              '            if let localURL = store.resolveLocalCoverPath(for: it), !localURL.path.isEmpty {',
+              '                d["coverFile"] = localURL.lastPathComponent',
+              '            }'])
+          if old_sync in s:
+              s = s.replace(old_sync, new_sync)
+              p.write_text(s, encoding='utf-8')
+
           left = []
           for f in pathlib.Path('ios/Sources').rglob('*.swift'):
               t = f.read_text(encoding='utf-8')
               for k in ('NavigationStack', 'NavigationSplitView', 'presentationDetents',
                         'scrollContentBackground', 'scrollDismissesKeyboard'):
+                  if k in t:
+                      left.append((str(f), k))
+          for f in pathlib.Path('apple-core/Sources').rglob('*.swift'):
+              t = f.read_text(encoding='utf-8')
+              for k in ('ContinuousClock', 'Task.sleep(for:', 'sleep(until:'):
                   if k in t:
                       left.append((str(f), k))
           print('patched swift files:', changed)
