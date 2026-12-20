@@ -1,0 +1,118 @@
+name: Build QuarkBox iOS (iOS 15 兼容版)
+
+# 用法：把本文件放到你 fork 的 QuarkBox 仓库的 .github/workflows/ios15-build.yml
+# 然后在 Actions 页点「Build QuarkBox iOS (iOS 15 兼容版)」→ Run workflow，
+# 跑完在页面底部 Artifacts 下载 QuarkBox-iOS15-unsigned.ipa。
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Patch source for iOS 15
+        run: |
+          python3 - <<'PY'
+          import pathlib
+
+          # 1) 最低系统 16.0 -> 15.0，并固定 Swift 语言模式为 5.0（Xcode 16 更稳）
+          p = pathlib.Path('ios/project.yml')
+          s = p.read_text(encoding='utf-8')
+          if 'iOS: "16.0"' in s:
+              s = s.replace('iOS: "16.0"', 'iOS: "15.0"')
+          if 'deploymentTarget: "16.0"' in s:
+              s = s.replace('deploymentTarget: "16.0"', 'deploymentTarget: "15.0"')
+          s = s.replace('SWIFT_VERSION: "5.9"', 'SWIFT_VERSION: "5.0"')
+          p.write_text(s, encoding='utf-8')
+
+          # 2) apple-core 包最低平台 16 -> 15
+          p = pathlib.Path('apple-core/Package.swift')
+          s = p.read_text(encoding='utf-8')
+          if '.iOS(.v16)' in s:
+              p.write_text(s.replace('.iOS(.v16)', '.iOS(.v15)'), encoding='utf-8')
+
+          # 3) 根视图：去掉 iPad 的 NavigationSplitView 分支（iOS 16 API），统一走 iPhone TabView
+          p = pathlib.Path('ios/Sources/App/QuarkBoxIOSApp.swift')
+          s = p.read_text(encoding='utf-8')
+          if 'if hSize == .regular {' in s:
+              start = s.index('            if hSize == .regular {')
+              tab_start = s.index('                // iPhone compact Obsidian TabView', start)
+              tab_end = s.index('                .tint(CinemaTheme.amber)\n', tab_start) + len('                .tint(CinemaTheme.amber)\n')
+              after = s.index('            }\n', tab_end) + len('            }\n')
+              block = s[tab_start:tab_end]
+              block = '\n'.join(line[4:] if line.startswith('    ') else line for line in block.split('\n'))
+              s = s[:start] + block + s[after:]
+              p.write_text(s, encoding='utf-8')
+
+          # 4) 其它 iOS 16 专属 API 降级：NavigationStack -> NavigationView；
+          #    去掉 presentationDetents / scrollContentBackground / scrollDismissesKeyboard（iOS 15 没有）
+          changed = 0
+          for f in sorted(pathlib.Path('ios/Sources').rglob('*.swift')):
+              s = f.read_text(encoding='utf-8')
+              o = s
+              s = s.replace('NavigationStack {', 'NavigationView {')
+              out = []
+              for line in s.splitlines(keepends=True):
+                  t = line.strip()
+                  if (t.startswith('.presentationDetents(')
+                          or t == '.scrollContentBackground(.hidden)'
+                          or t.startswith('.scrollDismissesKeyboard(')):
+                      continue
+                  out.append(line)
+              s = ''.join(out)
+              if s != o:
+                  changed += 1
+                  f.write_text(s, encoding='utf-8')
+
+          left = []
+          for f in pathlib.Path('ios/Sources').rglob('*.swift'):
+              t = f.read_text(encoding='utf-8')
+              for k in ('NavigationStack', 'NavigationSplitView', 'presentationDetents',
+                        'scrollContentBackground', 'scrollDismissesKeyboard'):
+                  if k in t:
+                      left.append((str(f), k))
+          print('patched swift files:', changed)
+          if left:
+              raise SystemExit('still has iOS16-only APIs: ' + repr(left))
+          print('patch ok')
+          PY
+
+      - name: Build unsigned IPA
+        run: |
+          set -euo pipefail
+          cd ios
+          xcodegen generate
+          xcodebuild \
+            -project QuarkBoxIOS.xcodeproj \
+            -scheme QuarkBoxIOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS="" \
+            build
+          APP="build/Build/Products/Release-iphoneos/QuarkBox.app"
+          test -d "$APP"
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build
+          zip -qry QuarkBox-iOS15-unsigned.ipa Payload
+          ls -lh QuarkBox-iOS15-unsigned.ipa
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' Payload/QuarkBox.app/Info.plist
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuarkBox-iOS15-unsigned
+          path: ios/build/QuarkBox-iOS15-unsigned.ipa
+          if-no-files-found: error
