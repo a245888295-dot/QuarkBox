@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WebKit
 import QuarkBoxCore
 
@@ -193,6 +194,7 @@ struct SettingsViewIOS: View {
     @State private var preferTmdb = true
     @State private var tmdbStatusMsg = ""
     @State private var testingTmdb = false
+    @State private var cookieExport: CookieExportPayload?
 
     var body: some View {
         List {
@@ -233,6 +235,38 @@ struct SettingsViewIOS: View {
                         }.foregroundColor(CinemaTheme.amber)
                     }
                 }
+                .listRowBackground(CinemaTheme.surface)
+            }
+
+            Section(header: Text("Cookie 导出"), footer: Text("网页登录成功后 Cookie 会自动保存，可在这里复制或另存为 .txt，供 OpenList 等第三方工具使用。Cookie 等同账号凭证，请勿泄露。").font(.system(size: 11.5)).foregroundColor(CinemaTheme.muted)) {
+                Button {
+                    cookieExport = CookieExportPayload(provider: "quark", title: "夸克网盘 Cookie", cookie: app.quark.cookie)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "square.and.arrow.up").foregroundColor(CinemaTheme.amber)
+                        Text("导出夸克 Cookie").foregroundColor(CinemaTheme.ivory)
+                        Spacer()
+                        Text(app.quarkLoggedIn ? "\(app.quark.cookie.count) 字符" : "未连接")
+                            .font(.system(size: 12))
+                            .foregroundColor(app.quarkLoggedIn ? CinemaTheme.muted : CinemaTheme.muted2)
+                    }
+                }
+                .disabled(!app.quarkLoggedIn)
+                .listRowBackground(CinemaTheme.surface)
+
+                Button {
+                    cookieExport = CookieExportPayload(provider: "115", title: "115 网盘 Cookie", cookie: app.net115.cookie)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "square.and.arrow.up").foregroundColor(CinemaTheme.amber)
+                        Text("导出 115 Cookie").foregroundColor(CinemaTheme.ivory)
+                        Spacer()
+                        Text(app.net115LoggedIn ? "\(app.net115.cookie.count) 字符" : "未连接")
+                            .font(.system(size: 12))
+                            .foregroundColor(app.net115LoggedIn ? CinemaTheme.muted : CinemaTheme.muted2)
+                    }
+                }
+                .disabled(!app.net115LoggedIn)
                 .listRowBackground(CinemaTheme.surface)
             }
 
@@ -393,7 +427,139 @@ struct SettingsViewIOS: View {
         .scrollDismissesKeyboard(.interactively)
         .background(CinemaTheme.bg.ignoresSafeArea())
         .navigationTitle("设置")
+        .sheet(item: $cookieExport) { payload in
+            CookieExportSheet(payload: payload)
+        }
     }
+}
+
+struct CookieExportPayload: Identifiable {
+    let id = UUID()
+    let provider: String
+    let title: String
+    let cookie: String
+
+    var fileName: String {
+        provider == "115" ? "115_cookie.txt" : "quark_cookie.txt"
+    }
+}
+
+private struct CookieShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+struct CookieExportSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let payload: CookieExportPayload
+    @State private var copied = false
+    @State private var shareItem: CookieShareItem?
+    @State private var exportError = ""
+
+    private var hasPuus: Bool {
+        payload.cookie.contains("__puus=") || payload.cookie.contains("__pus=")
+    }
+
+    var body: some View {
+        NavigationView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: hasPuus ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundColor(hasPuus ? CinemaTheme.success : CinemaTheme.amber)
+                    Text("共 \(payload.cookie.count) 字符 · \(hasPuus ? "包含 __puus 登录态" : "未检测到 __puus，可能已失效")")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(CinemaTheme.ivory)
+                }
+
+                ScrollView {
+                    Text(payload.cookie)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(CinemaTheme.text)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                }
+                .background(CinemaTheme.surfaceElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                if !exportError.isEmpty {
+                    Text(exportError)
+                        .font(.system(size: 12))
+                        .foregroundColor(CinemaTheme.danger)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        UIPasteboard.general.string = payload.cookie
+                        copied = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            Text(copied ? "已复制" : "复制全部")
+                        }
+                        .font(.system(size: 14.5, weight: .bold))
+                        .foregroundColor(CinemaTheme.bg)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(CinemaTheme.amber)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    Button {
+                        prepareShare()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.and.arrow.up")
+                            Text("分享 / 存为文件")
+                        }
+                        .font(.system(size: 14.5, weight: .bold))
+                        .foregroundColor(CinemaTheme.ivory)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(CinemaTheme.surfaceElevated)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                }
+
+                Text("「分享」里选择「存储到文件」即可导出为 \(payload.fileName)，也可直接发给其他设备。")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(CinemaTheme.muted)
+            }
+            .padding(16)
+            .background(CinemaTheme.bg.ignoresSafeArea())
+            .navigationTitle(payload.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .sheet(item: $shareItem) { item in
+                ActivityView(items: [item.url])
+            }
+        }
+    }
+
+    private func prepareShare() {
+        exportError = ""
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(payload.fileName)
+        do {
+            try payload.cookie.write(to: url, atomically: true, encoding: .utf8)
+            shareItem = CookieShareItem(url: url)
+        } catch {
+            exportError = "写入临时文件失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+struct ActivityView: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 struct LoginSheetIOS: View {
