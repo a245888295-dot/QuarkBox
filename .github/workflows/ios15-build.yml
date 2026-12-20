@@ -157,7 +157,7 @@ jobs:
           ])
           new_cb = '\n'.join([
               '        let is115Snap = is115',
-              '        let refreshCb: (@Sendable () async -> String?)',
+              '        let refreshCb: (@Sendable () async -> String?)?',
               '        if !fidSnap.isEmpty || !pcSnap.isEmpty {',
               '            refreshCb = {',
               '                if is115Snap {',
